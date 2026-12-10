@@ -40,13 +40,18 @@ func main() {
 				die(err)
 			}
 			return
+		case "forward":
+			if err := forwardCommand(os.Args[2:]); err != nil {
+				die(err)
+			}
+			return
 		case "version", "--version":
-			fmt.Println("tdl-forumclone v0.2.0")
+			fmt.Println("tdl-forumclone v0.3.0")
 			return
 		}
 	}
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "tdl-forumclone v0.2.0\nUsage: tdl forumclone [clone flags] | create [flags] | upload [flags]\nUse create --help or upload --help for subcommands.\nClone flags:")
+		fmt.Fprintln(os.Stderr, "tdl-forumclone v0.3.0\nUsage: tdl forumclone [clone flags] | create [flags] | upload [flags] | forward [flags]\nUse create --help, upload --help or forward --help for subcommands.\nClone flags:")
 		flag.PrintDefaults()
 	}
 	flag.StringVar(&from, "from", "", "source forum numeric ID")
@@ -286,7 +291,7 @@ func readState(path string, account, src, dst int64) (*state, error) {
 	}
 	return s, nil
 }
-func save(path string, s *state) error {
+func save(path string, s any) error {
 	b, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return err
@@ -340,8 +345,16 @@ func forward(ctx context.Context, api *tg.Client, sp, dp *tg.InputPeerChannel, s
 	for i, id := range b.IDs {
 		ids[i] = randomID(s.Account, s.Source, s.Destination, "forward", id)
 	}
-	req := &tg.MessagesForwardMessagesRequest{FromPeer: sp, ToPeer: dp, ID: b.IDs, RandomID: ids, Silent: true, DropAuthor: !keepAuthor}
-	if target := s.Topics[b.Topic]; target != 1 {
+	return sendForwardBatch(ctx, api, sp, dp, s.Topics[b.Topic], b.IDs, ids, keepAuthor)
+}
+
+// Acknowledge every message before advancing a persistent checkpoint.
+func sendForwardBatch(ctx context.Context, api *tg.Client, sp, dp *tg.InputPeerChannel, target int, messages []int, ids []int64, retainAuthor bool) error {
+	if target <= 0 {
+		return fmt.Errorf("invalid destination topic %d", target)
+	}
+	req := &tg.MessagesForwardMessagesRequest{FromPeer: sp, ToPeer: dp, ID: messages, RandomID: ids, Silent: true, DropAuthor: !retainAuthor}
+	if target != 1 {
 		req.SetTopMsgID(target)
 	}
 	u, err := api.MessagesForwardMessages(ctx, req)
@@ -361,7 +374,7 @@ func forward(ctx context.Context, api *tg.Client, sp, dp *tg.InputPeerChannel, s
 	ack := map[int64]bool{}
 	for _, x := range us {
 		if v, ok := x.(*tg.UpdateMessageID); ok {
-			ack[v.RandomID] = true
+			ack[v.RandomID] = v.ID > 0
 		}
 	}
 	for _, id := range ids {

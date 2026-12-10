@@ -1,10 +1,10 @@
-# tdl-forumclone v0.2.0 (experimental)
+# tdl-forumclone v0.3.0 (experimental)
 
 [English](README.md) | **Español**
 
 Extensión nativa de TDL para recrear los temas de un supergrupo tipo foro en otro y reenviar sus archivos utilizando la sesión existente de TDL y MTProto. También crea temas individuales y sube archivos locales, creando temas a partir de carpetas. No requiere Telethon ni bot; la clonación remota no descarga archivos. Código fuente original en Go. Usa tdl/extension v0.20.4 y gotd/td v0.140.0.
 
-**Estado:** versión experimental. Las 13 pruebas de lógica local (6 previas y 7 nuevas) han pasado con Go 1.23.2. La compilación mediante GitHub Actions y el funcionamiento inicial de v0.2.0 han sido confirmados por el usuario. No se han verificado independientemente todos los casos de uso con Telegram. Para compilar se necesita Go 1.25.8 o posterior y acceso a las dependencias. Verifica primero en dos grupos de prueba que administres y con contenido que tengas permiso para copiar.
+**Estado:** experimental. La compilación y el funcionamiento inicial de v0.2.0 fueron confirmados por el mantenedor. En v0.3.0 se han superado las 19 pruebas de lógica sin dependencias externas (13 anteriores y 6 nuevas) con Go 1.23.2. La compilación completa y el funcionamiento real de v0.3.0 con Telegram siguen pendientes de verificar. Para compilar se necesita Go 1.25.8 o posterior y acceso a las dependencias. Prueba primero con grupos pequeños y contenido que tengas permiso para copiar.
 
 ## Compilar e instalar (Windows 10/11 x64)
 
@@ -103,6 +103,63 @@ Se usa el cliente del SDK de TDL, su pool de conexiones y el uploader de gotd co
 **La subida local no tiene todavía un registro persistente de archivos enviados.** Si repites `upload`, reutiliza los temas, pero volverá a subir los archivos. Si falla o se cancela, comprueba los mensajes ya enviados antes de repetir con los archivos restantes. Los registros de clonación anteriores no cambian. Las subidas se detienen tras el primer lote con errores; las que ya estuvieran en curso pueden haber terminado. No se eliminan archivos locales ni temas. El recorrido rechaza archivos vacíos, enlaces simbólicos y rutas inválidas. No ejecutes simultáneamente otra instancia de clonación/subida contra el mismo grupo. Si una ejecución de creación/subida muere dejando un directorio `local-<cuenta>-<grupo>.lock` en los datos de la extensión, elimina únicamente ese directorio después de comprobar que no hay otro proceso activo.
 
 Para probar, crea un grupo privado de prueba, un tema vacío y dos subcarpetas con archivos pequeños. Revisa la vista previa, ejecuta con `--apply`, verifica los temas e ID, y comprueba el contenido recibido. Prueba después `--topic`, `--photo` y un vídeo MP4. No pruebes inicialmente con toda una colección.
+
+## Reenvío de canales a temas (v0.3.0)
+
+El subcomando `forward` migra un canal convencional o supergrupo sin temas a un tema de un supergrupo de destino con Temas habilitado. Ambos deben aparecer en los diálogos de la cuenta autenticada. Para orígenes que ya tengan temas, utiliza el modo de clonación anterior. Se aceptan los ID numéricos de `tdl chat ls`, incluido el prefijo `-100`.
+
+```powershell
+# Vista previa y listado de archivos, sin crear ni reenviar nada.
+tdl forumclone forward --from 1234567890 --to 9876543210 --title "Mi canal" --list
+# Crear o reutilizar el tema y reenviar los archivos.
+tdl forumclone forward --from 1234567890 --to 9876543210 --title "Mi canal" --apply
+# Usar automáticamente el nombre del canal de origen.
+tdl forumclone forward --from 1234567890 --to 9876543210 --auto-title --apply
+# Migrar varios canales a temas separados, uno detrás de otro.
+tdl forumclone forward --from 111111111 --from 222222222 --to 9876543210 --auto-title --apply
+# Reenviar a un tema existente por ID (1 = General).
+tdl forumclone forward --from 1234567890 --to 9876543210 --topic 150 --apply
+# Seleccionar MP4 y MKV de al menos 100 MiB, listarlos y reenviarlos.
+tdl forumclone forward --from 1234567890 --to 9876543210 --title "Videos" --filter "mp4,mkv" --min-size 104857600 --list --apply
+# Incluir texto y conservar la atribución original; mantener estas opciones al reanudar.
+tdl forumclone forward --from 1234567890 --to 9876543210 --title "Archivo" --all --keep-author --apply
+# Inventariar todo el historial aunque ya haya archivos reenviados.
+tdl forumclone forward --from 1234567890 --to 9876543210 --title "Mi canal" --list-all
+```
+
+### Opciones de reenvío
+
+| Opción | Función |
+|---|---|
+| `--from ID` | Canal o supergrupo sin temas de origen; repetible. |
+| `--to ID` | Grupo de destino con temas habilitados. |
+| `--title TITULO` | Crear o reutilizar un tema cuyo nombre coincida exactamente (distingue mayúsculas). |
+| `--auto-title` | Usar el nombre de cada canal; obligatorio con varios orígenes. Rechaza nombres de origen duplicados. |
+| `--topic ID` | Elegir un tema existente por ID, en lugar del nombre. |
+| `--new` | Crear un tema separado la primera vez, aunque ya exista uno con el mismo título; al repetir se reanuda el mismo tema. |
+| `--list` | Mostrar ID de mensaje, tamaño en bytes, tipo y nombre antes del envío. También puede combinarse con `--apply`. Empieza después del punto de control guardado. |
+| `--list-all` | Inventariar todo el historial coincidente, ignorando el punto de control; no admite `--apply`. |
+| `--filter EXT,EXT` | Extensiones de archivo separadas por comas, sin distinguir mayúsculas (punto inicial opcional). |
+| `--min-size BYTES`, `--max-size BYTES` | Límites inclusivos en bytes; cero desactiva el límite correspondiente. Los tamaños desconocidos se excluyen si hay un límite activo. |
+| `--all` | Incluir texto y otros mensajes ordinarios; incompatible con filtros de archivos. |
+| `--keep-author` | Conservar la atribución del reenvío; por defecto se elimina. |
+| `--batch N` | Mensajes ordinarios por petición (1–100, predeterminado 50); no divide álbumes por este límite. |
+| `--delay 2s` | Pausa entre escrituras (predeterminado 1 s). |
+| `--state FILE` | JSON de progreso personalizado, solo con un origen. |
+| `--retry-pending`, `--accept-pending` | Resolver un lote ambiguo tras verificarlo manualmente; solo un origen, requiere `--apply`. |
+| `--apply` | Ejecutar la creación y el reenvío. Sin él no se escribe en Telegram. |
+
+Escoge exactamente una de `--title`, `--auto-title` o `--topic`. Con varios orígenes se procesan uno por uno, cada uno con su propio estado. Usa nombres diferentes o `--new` si no quieres reutilizar temas existentes. Se detiene si origen y destino coinciden, un título es ambiguo, falta un tema mapeado, está cerrado o el origen prohíbe reenviar. Si falla un canal, los anteriores pueden haber terminado ya.
+
+Se seleccionan fotos y documentos de Telegram (vídeos, audio, comprimidos, etc.), sin descargar los archivos. Las fotos reciben un nombre sintético `.jpg` y tamaño desconocido (`-1`); los documentos sin nombre reciben un nombre sintético sin extensión. Los filtros por extensión no deducen el nombre a partir del MIME. Los filtros seleccionan mensajes individualmente, así que un álbum parcialmente coincidente puede quedar reducido a sus elementos seleccionados. Sin filtros, los álbumes seleccionados completos se reenvían juntos, en orden ascendente de ID de mensaje. El reenvío nativo conserva los pies de foto. Con `--all`, Telegram puede rechazar ciertos tipos de mensaje. No se evaden restricciones de contenido protegido. El escaneo conserva metadatos en memoria, no los archivos.
+
+### Progreso y recuperación del reenvío
+
+Repite **exactamente** el mismo origen, destino, selector de tema, `--new`, `--all`, `--keep-author` y filtros al reanudar. Por defecto se usa `forward-<cuenta>-<origen>-<destino>-<hash-selector>.json` en los datos de la extensión. Se recuerda el ID real del tema de destino, incluso si cambia de nombre. No cambies de `--title` a `--topic`, no alternes `--new` ni borres el JSON al reanudar: un selector o estado personalizado nuevo puede iniciar otra migración y duplicar mensajes. Cambiar filtros o atribución con el mismo estado se rechaza. Si quieres realizar deliberadamente otra migración, usa otro destino y estado.
+
+El JSON contiene `target_topic`, `last_message`, `seed`, `creating_topic` y `pending_batch`. Antes de enviar se guarda el lote pendiente; el punto de control avanza al confirmar Telegram todos sus ID. Si la respuesta fue ambigua, comprueba el destino. Si llegaron todos, repite el comando original de un solo origen con `--accept-pending --apply`; si no llegó ninguno, con `--retry-pending --apply`. Un lote parcialmente entregado requiere reconciliación manual: no se presupone deduplicación indefinida.
+
+Si `creating_topic` es `true`, haz copia del JSON y comprueba el destino. Si se creó el tema, introduce su ID confirmado en `target_topic` y cambia `creating_topic` a `false`; si confirmas que no se creó, cambia solo `creating_topic` a `false` y repite. No cambies `seed`. Borra directorios `.lock` residuales únicamente si no hay procesos activos. No ejecutes clone/upload/forward simultáneamente contra el mismo grupo. La primera ejecución puede crear un tema vacío si no hay archivos coincidentes. Las siguientes añaden solo ID nuevos; no sincronizan ediciones ni borrados. En canales grandes el escaneo inicial puede tardar.
 
 ## Estado y recuperación
 
