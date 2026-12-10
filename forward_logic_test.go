@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"reflect"
 	"testing"
 )
 
@@ -238,5 +239,120 @@ func TestFilenameGlobLegacyState(t *testing.T) {
 	}
 	if s.check(updated) == nil || forwardStateName(scope) != forwardStateName(updated) {
 		t.Fatal("adding a glob must not silently restart legacy migration")
+	}
+}
+
+func TestNaturalFilenameCompare(t *testing.T) {
+	for _, pair := range [][2]string{{"fiesta2.mp4", "fiesta10.mp4"}, {"A9", "a10"}, {"x999999999999999999999", "x1000000000000000000000"}, {"a2", "a2b"}, {"a0", "a1"}} {
+		if naturalCompare(pair[0], pair[1]) >= 0 || naturalCompare(pair[1], pair[0]) <= 0 {
+			t.Fatalf("wrong order: %q", pair)
+		}
+	}
+	if naturalCompare("FIESTA02.mp4", "fiesta2.MP4") != 0 {
+		t.Fatal("case/zero equivalence")
+	}
+}
+func idsOf(rows []mediaRow) []int {
+	var ids []int
+	for _, r := range rows {
+		ids = append(ids, r.item.ID)
+	}
+	return ids
+}
+func namedRow(id int, album int64, name string) mediaRow {
+	return mediaRow{item: item{id, 1, album}, name: name}
+}
+func TestForwardNaturalPlan(t *testing.T) {
+	rows := []mediaRow{namedRow(11, 0, "fiesta10.mp4"), namedRow(12, 0, "Fiesta2.mp4"), namedRow(13, 0, "fiesta02.mp4"), namedRow(14, 0, ""), namedRow(15, 0, "fiesta1.mp4")}
+	work, ordered, err := planForward(rows, "name", 50)
+	if err != nil || !reflect.DeepEqual(idsOf(ordered), []int{15, 12, 13, 11, 14}) || len(work) != 5 {
+		t.Fatalf("%v %v %v", work, idsOf(ordered), err)
+	}
+	for _, b := range work {
+		if len(b.IDs) != 1 {
+			t.Fatal("name mode combined ordinary messages")
+		}
+	}
+}
+func TestForwardNameKeepsAlbums(t *testing.T) {
+	rows := []mediaRow{namedRow(1, 44, "z10.jpg"), namedRow(2, 44, "a2.jpg"), namedRow(3, 0, "b.jpg"), namedRow(4, 0, "a1.jpg")}
+	work, ordered, err := planForward(rows, "name", 50)
+	if err != nil || !reflect.DeepEqual(idsOf(ordered), []int{4, 1, 2, 3}) || len(work) != 3 || !reflect.DeepEqual(work[1].IDs, []int{1, 2}) {
+		t.Fatalf("%v %v %v", work, idsOf(ordered), err)
+	}
+}
+func TestForwardDatePlan(t *testing.T) {
+	rows := []mediaRow{namedRow(5, 0, "a"), namedRow(2, 0, "z"), namedRow(3, 0, "b")}
+	work, ordered, err := planForward(rows, "date", 2)
+	if err != nil || len(work) != 2 || !reflect.DeepEqual(idsOf(ordered), []int{2, 3, 5}) {
+		t.Fatalf("%v %v %v", work, idsOf(ordered), err)
+	}
+}
+func TestNameCheckpointResume(t *testing.T) {
+	scope := forwardScope{Account: 1, Source: 2, Destination: 3, Selector: "auto", FromTopic: 42}
+	s := channelState{Scope: scope, Seed: 5, Target: 99, Last: 10, Window: 30}
+	s.commitBatch(batch{Topic: 1, IDs: []int{30}})
+	if s.Last != 10 || !s.completed(30) || s.completed(11) || s.completed(31) {
+		t.Fatal("out-of-order ID skipped")
+	}
+	s.Pending = &batch{Topic: 1, IDs: []int{11, 12}}
+	data, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var r channelState
+	if err = json.Unmarshal(data, &r); err != nil {
+		t.Fatal(err)
+	}
+	if err = r.check(scope); err != nil {
+		t.Fatal(err)
+	}
+	if r.checkOrder("date") == nil || r.checkOrder("name") != nil {
+		t.Fatal("active window sort change")
+	}
+	r.commitBatch(*r.Pending)
+	if !r.completed(11) || !r.completed(12) || !r.completed(30) || r.completed(13) || r.Pending != nil {
+		t.Fatal("resume lost acknowledged IDs")
+	}
+	r.commitBatch(batch{Topic: 1, IDs: []int{13}})
+	r.finishWindow()
+	if r.Last != 30 || r.Window != 0 || len(r.Done) != 0 || r.completed(31) || r.checkOrder("date") != nil {
+		t.Fatalf("bad final state %+v", r)
+	}
+}
+func TestNameCheckpointValidation(t *testing.T) {
+	scope := forwardScope{Account: 1, Source: 2, Destination: 3, Selector: "auto"}
+	for _, s := range []channelState{
+		{Scope: scope, Seed: 5, Target: 99, Last: 10, Window: 9},
+		{Scope: scope, Seed: 5, Target: 99, Last: 10, Done: map[int]bool{11: true}},
+		{Scope: scope, Seed: 5, Target: 99, Last: 10, Window: 30, Done: map[int]bool{31: true}},
+		{Scope: scope, Seed: 5, Target: 99, Last: 10, Window: 30, Done: map[int]bool{11: true}, Pending: &batch{Topic: 1, IDs: []int{11}}},
+		{Scope: scope, Seed: 5, Target: 99, Last: 10, Window: 30, Pending: &batch{Topic: 1, IDs: []int{31}}},
+	} {
+		if s.check(scope) == nil {
+			t.Fatalf("invalid state accepted %+v", s)
+		}
+	}
+	s := channelState{Scope: scope, Seed: 5, Target: 99, Last: 10, Pending: &batch{Topic: 1, IDs: []int{11}}}
+	if s.checkOrder("name") == nil || s.checkOrder("date") != nil {
+		t.Fatal("legacy pending mode not preserved")
+	}
+	s.commitBatch(*s.Pending)
+	if s.Last != 11 || s.checkOrder("name") != nil {
+		t.Fatal("legacy commit changed")
+	}
+}
+func TestSourceTopicCheckpointIsolation(t *testing.T) {
+	a := forwardScope{Account: 1, Source: 2, Destination: 3, Selector: "auto"}
+	b := a
+	b.FromTopic = 1
+	c := b
+	c.FromTopic = 20
+	if forwardStateName(a) == forwardStateName(b) || forwardStateName(b) == forwardStateName(c) || forwardStateName(a) == forwardStateName(c) {
+		t.Fatal("topic checkpoint collision")
+	}
+	s := channelState{Scope: b, Seed: 5, Target: 99}
+	if s.check(c) == nil {
+		t.Fatal("cross-topic custom state accepted")
 	}
 }

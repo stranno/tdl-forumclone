@@ -1,24 +1,24 @@
-# tdl-forumclone v0.3.1 (experimental)
+# tdl-forumclone v0.3.2 (experimental)
 
 **English** | [Español](README.es.md)
 
-A native [TDL](https://github.com/iyear/tdl) extension for recreating the topics of a Telegram forum supergroup in another group and forwarding their media using the existing TDL session and MTProto. It can also create individual topics, upload local files, and automatically create topics from local folders. It can also migrate ordinary channels and non-forum supergroups into individual forum topics, without downloading their files.
+A native [TDL](https://github.com/iyear/tdl) extension for recreating the topics of a Telegram forum supergroup in another group and forwarding their media using the existing TDL session and MTProto. It can also create individual topics, upload local files, and automatically create topics from local folders. It can also migrate ordinary channels, non-forum supergroups, or individual forum topics into new or existing topics, including within the same forum, without downloading their files. Forwarding can be chronological or naturally sorted by filename.
 
 No Telethon, bot, or additional Telegram login is required. Remote cloning does not download media to your computer. Written in Go, using `tdl/extension` v0.20.4 and `gotd/td` v0.140.0.
 
-**Status:** Experimental. v0.2.0 was successfully built and initially tested by the repository maintainer. In v0.3.1, all 26 dependency-free logic tests (19 existing and 7 new) passed with Go 1.23.2. The full v0.3.1 build and live Telegram behavior remain to be verified. Building requires Go 1.25.8 or later and access to dependencies. Test with small groups and content you have permission to copy.
+**Status:** Experimental. The repository maintainer reported that the versions through v0.3.1 were working. In v0.3.2, all 40 dependency-free Go logic tests passed locally, including tests for natural sorting, album grouping, interrupted name-order forwarding, topic-specific state isolation, and actual FFprobe calls on generated MP4/MKV files. The full v0.3.2 build and live Telegram behavior remain to be verified. Building requires Go 1.25.8 or later and access to dependencies. Test with small groups and content you have permission to copy.
 
 ## Features
 
 - Clone forum topics, including empty topics, and forward their media without downloading it locally.
 - Preserve topic names, icon colors, and custom emoji when Telegram permits.
 - Forward messages with or without the original forward attribution.
-- Preserve captions, albums, and chronological message order within each topic.
+- Preserve captions and albums; forward in chronological order or natural filename order.
 - Resume remote cloning and copy newly added messages using persistent state.
 - Create individual topics or reuse existing topics by exact title.
 - Upload local files and folders, with automatic topic creation from subfolders.
-- Configure upload threads, concurrency, captions, and notifications.
-- Forward ordinary channels into newly created or existing topics, with optional extension, filename glob and size filters, inventory and incremental checkpoints.
+- Configure upload threads, concurrency, captions, notifications, and video/document classification, optionally using FFprobe.
+- Forward ordinary channels or individual forum topics into newly created or existing topics, with extension, filename glob and size filters, ordered inventory and incremental checkpoints.
 - Preview operations without making changes; `--apply` is required to write to Telegram.
 
 ## Build and installation (Windows 10/11 x64)
@@ -138,6 +138,9 @@ If the root topic name matches an immediate subfolder name, the operation stops 
 | `-l`, `--limit` | Concurrent files (1–8, default 1 to preserve order). |
 | `--caption` | Shared plain-text caption for all files. Default: empty. |
 | `--photo` | Send JPEG/PNG files as photos (Telegram may recompress them). Default: upload as files. |
+| `--video` | Strict video mode: validate all files before creating topics or uploading; use FFprobe if available, otherwise the built-in MP4 parser. |
+| `--document` | Force generic document classification; mutually exclusive with `--video`, `--photo` and `--ffprobe`. |
+| `--ffprobe` | Use FFprobe for video candidates; requires `ffprobe` in PATH. Without `--video`, failed probes fall back to documents. |
 | `--notify` | Enable notifications. Uploads are silent by default. |
 | `--no-progress` | Hide progress output. |
 | `--delay 2s` | Delay between topic creations and upload batches (default 1 second). |
@@ -148,6 +151,21 @@ tdl forumclone create --help
 tdl forumclone upload --help
 tdl forumclone version
 ```
+
+### Video and document upload modes (v0.3.2)
+
+```powershell
+# Strict video upload, using FFprobe for metadata (no transcoding).
+tdl forumclone upload -c 9876543210 --title "Videos" -p "D:\Videos" --video --ffprobe -l 1 -t 8 --apply
+# Mixed folder: recognized videos as videos, other files as documents.
+tdl forumclone upload -c 9876543210 --topic 150 -p "D:\Collection" --ffprobe --apply
+# Force every file to be a generic document.
+tdl forumclone upload -c 9876543210 --topic 150 -p "D:\Videos" --document --apply
+```
+
+Run `ffprobe -version` to check availability. FFprobe is optional unless `--ffprobe` is explicitly supplied; it is not bundled. With `--video`, all selected files must have valid video metadata, including positive duration and dimensions. Cover art is not treated as a video. A folder containing non-video files will fail preflight before topics are created or uploads start. Omit `--apply` to preview (strict mode also probes the files). For mixed folders use `--ffprobe`, optionally with `--photo` for JPEG/PNG. Candidate videos are selected by detected MIME or common video extensions; failed probes in mixed mode issue a warning and force document classification. Probes time out after 60 seconds per file.
+
+The extension sends Telegram video attributes with the actual duration, dimensions and MIME; it requests video rather than GIF treatment for silent videos. `--document` sends the MTProto `force_file` flag and omits video attributes. FFprobe-assisted uploads mark MP4 as streamable only when the `moov` box precedes media data; this is a conservative hint, not a playback guarantee. The default built-in MP4 behavior is unchanged when no new flags are used. No files are transcoded, remuxed or modified locally. Telegram decides final classification, may generate additional server-side versions, and client playback depends on format and codec. MP4 with H.264/AAC and faststart is the safest choice; MKV, WebM and other formats are not guaranteed to play inline. These flags affect local `upload` only, not the original `tdl up` or server-side forwarding.
 
 ### Local upload implementation and limitations
 
@@ -161,9 +179,9 @@ Local files and topics are never deleted. File discovery rejects empty files, sy
 
 For an initial test, use a private test group, an empty topic, and two subfolders containing small files. Review the preview, execute with `--apply`, and verify the topic IDs and received files. Then test `--topic`, `--photo`, and an MP4 video. Avoid starting with an entire collection.
 
-## Channel-to-topic forwarding (v0.3.0+)
+## Channel-to-topic and topic-to-topic forwarding
 
-The `forward` subcommand migrates a broadcast channel or non-forum supergroup into a single topic of an existing forum supergroup. Both chats must be in the authenticated account's dialog list. Use the existing clone mode for a source that is itself a forum. Numeric IDs from `tdl chat ls` (including `-100` IDs) are supported.
+The `forward` subcommand migrates a broadcast channel, non-forum supergroup or one selected topic of a forum into a single topic of an existing forum supergroup. Both chats must be in the authenticated account's dialog list. For a forum source, `--from-topic ID` is required; use `1` for General. Use the existing clone mode to migrate the entire forum. Numeric chat IDs from `tdl chat ls` (including `-100` IDs) are supported; topic IDs are positive message IDs. The source and destination may be the same forum if their topic IDs differ.
 
 ```powershell
 # Preview and list every selected file, without creating or sending anything.
@@ -186,16 +204,26 @@ tdl forumclone forward --from 1234567890 --to 9876543210 --title "Parties" --mat
 tdl forumclone forward --from 1234567890 --to 9876543210 --title "Selection" --match "fiesta*.mp4" --match "trip*.mkv" --exclude "*preview*" --exclude "*trailer*" --list-all
 # Inventory the full history even after a previous forwarding run.
 tdl forumclone forward --from 1234567890 --to 9876543210 --title "My channel" --list-all
+# Preview the exact publication order of matching files in source topic 42.
+tdl forumclone forward --from 1234567890 --from-topic 42 --to 9876543210 --title "Parties" --match "fiesta*" --sort name --list-all
+# Create/reuse the destination topic and forward in natural filename order.
+tdl forumclone forward --from 1234567890 --from-topic 42 --to 9876543210 --title "Parties" --match "fiesta*" --sort name --apply
+# Forward between different topics in the same forum.
+tdl forumclone forward --from 1234567890 --from-topic 42 --to 1234567890 --topic 150 --sort date --apply
+# Use the source topic's title in a different forum.
+tdl forumclone forward --from 1234567890 --from-topic 42 --to 9876543210 --auto-title --apply
 ```
 
 ### Forward options
 
 | Option | Description |
 |---|---|
-| `--from ID` | Numeric source channel or non-forum supergroup ID; repeat for several sources. |
+| `--from ID` | Numeric source channel or supergroup ID; repeat for several non-forum sources. |
+| `--from-topic ID` | Select one topic in a source forum (1 = General). Requires exactly one source. |
+| `--sort date`, `--sort name` | Original publication order (default) or natural, case-insensitive filename order. |
 | `--to ID` | Destination supergroup with topics enabled. |
 | `--title TITLE` | Create or reuse an exact, case-sensitive unique topic title. |
-| `--auto-title` | Use each source title; required for multiple sources. Duplicate source titles are rejected. |
+| `--auto-title` | Use each source channel or selected topic title; required for multiple sources. Duplicate source titles are rejected. |
 | `--topic ID` | Select an existing topic unambiguously, instead of a title. |
 | `--new` | Create a separate topic on the first run, even if its title already exists. Repeated runs with the same options resume that topic. |
 | `--list` | Print selected message IDs, byte sizes, types and file names, including when combined with `--apply`. By default selection starts after the saved checkpoint. |
@@ -206,15 +234,15 @@ tdl forumclone forward --from 1234567890 --to 9876543210 --title "My channel" --
 | `--min-size BYTES`, `--max-size BYTES` | Inclusive byte limits; zero disables that limit. Unknown sizes are excluded when a size limit is active. |
 | `--all` | Include ordinary text and other message types; incompatible with file filters. |
 | `--keep-author` | Retain forwarding attribution; otherwise drop it. |
-| `--batch N` | Maximum ordinary messages per request (1–100, default 50). Albums are not split by this limit. |
+| `--batch N` | Maximum ordinary messages per request in date mode (1–100, default 50). Name mode sends individual ordinary messages; neither mode splits albums by this limit. |
 | `--delay 2s` | Pause between writes (default 1s). |
 | `--state FILE` | Custom progress JSON, single source only. |
 | `--retry-pending`, `--accept-pending` | Resolve an ambiguous batch after manual verification; single source only, requires `--apply`. |
 | `--apply` | Actually create and forward. Without it, no Telegram writes occur. |
 
-Choose exactly one of `--title`, `--auto-title` or `--topic`. With multiple sources, run sequentially using `--auto-title`; each source has its own checkpoint. Use distinct titles or `--new` if existing destination topics should not be reused. The operation stops if a source and destination are identical, an exact title is ambiguous, a mapped topic is missing or closed, or the source disallows forwarding. Earlier sources may already have completed if a later one fails.
+Choose exactly one of `--title`, `--auto-title` or `--topic`. With multiple sources, run sequentially using `--auto-title`; each source has its own checkpoint. Use distinct titles or `--new` if existing destination topics should not be reused. The operation stops if the source and destination topics are identical, an exact title is ambiguous, a mapped topic is missing or closed, or the source disallows forwarding. Same-chat forwarding requires `--from-topic` and a different destination topic. For multiple sources, `--from-topic` is not supported. Earlier sources may already have completed if a later one fails.
 
-Files are Telegram photos and documents (videos, audio, archives, etc.). No file payloads are downloaded. Photos use a synthetic `.jpg` filename and unknown size (`-1`); unnamed documents use a synthetic name without an extension. Filename filters cannot match unnamed documents by MIME type. Filters select individual messages, so a partially matching album may contain only its selected members. Without filters, complete selected albums are forwarded together in ascending message ID order. Captions are carried by Telegram's native forwarding. `--all` may encounter message types that Telegram refuses to forward; protected content is never bypassed. The scan lists metadata in memory, not file contents.
+Files are Telegram photos and documents (videos, audio, archives, etc.). No file payloads are downloaded. Photos use a synthetic `.jpg` filename and unknown size (`-1`); unnamed documents use a synthetic name without an extension. Filename filters cannot match unnamed documents by MIME type. Filters select individual messages, so a partially matching album may contain only its selected members. Complete selected albums are forwarded together in ascending message ID order internally, even when using filename sorting. Captions are carried by Telegram's native forwarding. `--all` may encounter message types that Telegram refuses to forward; protected content is never bypassed. The scan lists metadata in memory, not file contents.
 
 ### Filename wildcards (v0.3.1)
 
@@ -222,13 +250,19 @@ Patterns match the entire displayed filename, not captions or directory paths. `
 
 Existing v0.3.0 forwarding states are compatible if no glob filters are added. Pattern order, duplicate patterns and letter case do not change the stored scope; changing the actual pattern set does. An existing checkpoint rejects changed patterns instead of silently resuming a different selection or creating duplicates. For a different selection, choose a distinct destination topic (and a new state if needed); do not reuse an old checkpoint or delete it to resume.
 
+### Publication order
+
+`--sort date` (default) uses ascending Telegram message IDs, i.e. original publication order. `--sort name` sorts the selected file names naturally, ignoring case and comparing ASCII digit runs numerically (e.g. `fiesta2.mp4` before `fiesta10.mp4`). Leading zeros are ignored for numeric comparison; equivalent names are resolved by ascending message ID. This is not locale-specific collation. Text without a filename follows named media. Albums are indivisible and are placed by their naturally smallest selected filename, with their internal original order preserved. Therefore a mixed-name album can be an exception to strictly alphabetical ordering of individual files.
+
+Name mode sends each ordinary message in a separate acknowledged request, or an entire selected album in one request. This prevents a server-side ID sort from undoing the desired publication order but may be slower, particularly with the default one-second `--delay`. `--list` and `--list-all` show the planned send order. Incremental runs append new files in the requested order; they cannot insert them among messages already published. A running name-order window is fixed at the highest selected ID of its initial scan: later messages are deferred until the next run. Resume with `--sort name` until that window finishes. For a consistent snapshot, avoid edits, deletions and concurrent album uploads while copying.
+
 ### Forward progress and recovery
 
-Use the **same** source, destination, topic selector, `--new`, `--all`, `--keep-author` and filters when resuming. The default JSON is stored under the extension data directory and named `forward-<account>-<source>-<destination>-<selector-hash>.json`. The actual destination topic ID is remembered, including after a rename. Do not switch from `--title` to `--topic`, change `--new`, or delete the checkpoint to resume; a new selector or custom state can start a separate migration and duplicate messages. A different filter or attribution option on an existing state is rejected. Use a separate destination and state if intentionally performing another migration.
+Use the **same** source, `--from-topic` (if applicable), destination, topic selector, `--new`, `--all`, `--keep-author` and filters when resuming. Keep the same `--sort` while a name-order window or pending batch is active. You may change the order for subsequent new messages once it is complete. The default JSON is stored under the extension data directory and named `forward-<account>-<source>-<destination>-<selector-hash>.json`. The source topic ID is included in the scope and selector hash when present; existing channel checkpoints are compatible. The actual destination topic ID is remembered, including after a rename. Do not switch from `--title` to `--topic`, change `--new`, or delete the checkpoint to resume; a new selector or custom state can start a separate migration and duplicate messages. A different filter or attribution option on an existing state is rejected. Use a separate destination and state if intentionally performing another migration.
 
-The JSON records `target_topic`, `last_message`, `seed`, `creating_topic` and `pending_batch`. Before each send a pending batch is saved; after Telegram acknowledges all IDs, the checkpoint advances. If a batch is ambiguous, verify the destination manually. If every message arrived, repeat the original single-source command with `--accept-pending --apply`; if none arrived, use `--retry-pending --apply`. A partial delivery needs manual reconciliation; no automatic retry is assumed safe indefinitely.
+The JSON records `target_topic`, `last_message`, `seed`, `creating_topic` and `pending_batch`. Before each send a pending batch is saved. In date mode the checkpoint advances after Telegram acknowledges all IDs. In name mode, `name_window` stores the upper ID boundary and `name_done` records individually acknowledged IDs, preventing high IDs sent first from skipping older unsent messages; after the full window finishes, these fields are cleared and `last_message` advances. Do not edit these fields to resume. If a batch is ambiguous, verify the destination manually. If every message arrived, repeat the original single-source command with `--accept-pending --apply`; if none arrived, use `--retry-pending --apply`. A partial delivery needs manual reconciliation; no automatic retry is assumed safe indefinitely.
 
-If `creating_topic` is `true`, inspect the destination before retrying. Back up the JSON first. If creation succeeded, set `target_topic` to the confirmed new ID and `creating_topic` to `false`; if you confirm it did not occur, set only `creating_topic` to `false` and rerun. Do not change the seed. Remove stale `.lock` directories only when no process is active. Do not run clone/upload/forward concurrently against the same group. The first run may create an empty topic if no files match. Later runs only append newer selected message IDs; they do not sync edits or deletions. The initial scan may take time on large channels.
+If `creating_topic` is `true`, inspect the destination before retrying. Back up the JSON first. If creation succeeded, set `target_topic` to the confirmed new ID and `creating_topic` to `false`; if you confirm it did not occur, set only `creating_topic` to `false` and rerun. Do not change the seed. Remove stale `.lock` directories only when no process is active. Do not run clone/upload/forward concurrently against the same group. The first run may create an empty topic if no files match. Later runs only append newer selected message IDs (sorted within each run); they do not sync edits or deletions. The initial scan may take time on large channels.
 
 ## Cloning state and recovery
 

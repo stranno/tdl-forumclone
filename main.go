@@ -46,12 +46,12 @@ func main() {
 			}
 			return
 		case "version", "--version":
-			fmt.Println("tdl-forumclone v0.3.1")
+			fmt.Println("tdl-forumclone v0.3.2")
 			return
 		}
 	}
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "tdl-forumclone v0.3.1\nUsage: tdl forumclone [clone flags] | create [flags] | upload [flags] | forward [flags]\nUse create --help, upload --help or forward --help for subcommands.\nClone flags:")
+		fmt.Fprintln(os.Stderr, "tdl-forumclone v0.3.2\nUsage: tdl forumclone [clone flags] | create [flags] | upload [flags] | forward [flags]\nUse create --help, upload --help or forward --help for subcommands.\nClone flags:")
 		flag.PrintDefaults()
 	}
 	flag.StringVar(&from, "from", "", "source forum numeric ID")
@@ -103,7 +103,7 @@ func resolve(ctx context.Context, api *tg.Client, src, dst int64) (*tg.InputPeer
 			if p, ok := it.Value().Peer.(*tg.InputPeerChannel); ok && (p.ChannelID == src || p.ChannelID == dst) {
 				found[p.ChannelID] = p
 			}
-			if len(found) == 2 {
+			if len(found) == 2 || (src == dst && found[src] != nil) {
 				return found[src], found[dst], nil
 			}
 		}

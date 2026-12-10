@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"time"
 
 	"github.com/gotd/td/tg"
@@ -17,9 +16,9 @@ import (
 
 type forwardOptions struct {
 	sources, includes, excludes                                          pathFlags
-	to, title, statePath, ext                                            string
+	to, title, statePath, ext, order                                     string
 	auto, newTopic, apply, all, keepAuthor, list, listAll, retry, accept bool
-	topic, limit                                                         int
+	topic, fromTopic, limit                                              int
 	min, max                                                             int64
 	delay                                                                time.Duration
 	filter                                                               forwardFilter
@@ -28,10 +27,12 @@ type forwardOptions struct {
 func forwardCommand(args []string) error {
 	var o forwardOptions
 	f := flag.NewFlagSet("forward", flag.ContinueOnError)
-	f.Var(&o.sources, "from", "source channel or non-forum supergroup ID (repeatable)")
+	f.Var(&o.sources, "from", "source channel or supergroup ID (repeatable)")
 	f.StringVar(&o.to, "to", "", "destination forum ID")
 	f.StringVar(&o.title, "title", "", "create/reuse topic by exact title")
-	f.BoolVar(&o.auto, "auto-title", false, "use each source channel title")
+	f.BoolVar(&o.auto, "auto-title", false, "use the source channel or source topic title")
+	f.IntVar(&o.fromTopic, "from-topic", 0, "source forum topic ID (1 = General; one source only)")
+	f.StringVar(&o.order, "sort", "date", "publication order: date or natural filename order: name")
 	f.IntVar(&o.topic, "topic", 0, "existing destination topic ID")
 	f.BoolVar(&o.newTopic, "new", false, "create a separate topic on first run; resume it on later runs")
 	f.BoolVar(&o.all, "all", false, "include ordinary text and other messages (incompatible with file filters)")
@@ -50,7 +51,7 @@ func forwardCommand(args []string) error {
 	f.IntVar(&o.limit, "batch", 50, "ordinary messages per request (1-100)")
 	f.DurationVar(&o.delay, "delay", time.Second, "pause between write requests")
 	f.Usage = func() {
-		fmt.Fprintln(f.Output(), "Usage: tdl forumclone forward --from CHANNEL --to FORUM (--title TITLE | --auto-title | --topic ID) [flags]")
+		fmt.Fprintln(f.Output(), "Usage: tdl forumclone forward --from CHAT [--from-topic ID] --to FORUM (--title TITLE | --auto-title | --topic ID) [flags]")
 		f.PrintDefaults()
 	}
 	if err := f.Parse(args); err != nil {
@@ -72,6 +73,9 @@ func forwardCommand(args []string) error {
 	if f.NArg() != 0 || len(o.sources) == 0 || o.to == "" || count != 1 || o.topic < 0 || (o.newTopic && o.topic != 0) || o.limit < 1 || o.limit > 100 || o.delay < 0 || (o.retry && o.accept) || (!o.apply && (o.retry || o.accept)) || (len(o.sources) > 1 && (!o.auto || o.statePath != "" || o.retry || o.accept)) {
 		f.Usage()
 		return fmt.Errorf("invalid arguments; multiple sources require --auto-title and separate default state files")
+	}
+	if o.fromTopic < 0 || (o.fromTopic > 0 && len(o.sources) != 1) || (o.order != "date" && o.order != "name") {
+		return fmt.Errorf("--from-topic requires one source and a positive ID; --sort must be date or name")
 	}
 	if o.listAll && o.apply {
 		return fmt.Errorf("--list-all is preview-only; use --list --apply to forward new messages")
@@ -104,7 +108,7 @@ func forwardCommand(args []string) error {
 		if err != nil {
 			return err
 		}
-		if id == dst || seen[id] {
+		if (id == dst && o.fromTopic == 0) || seen[id] {
 			return fmt.Errorf("duplicate source or source equals destination: %d", id)
 		}
 		seen[id] = true
@@ -138,7 +142,11 @@ func runChannelForward(ctx context.Context, e *extension.Extension, sources []in
 			return err
 		}
 		dp = d
-		r, err := api.ChannelsGetChannels(ctx, []tg.InputChannelClass{&tg.InputChannel{ChannelID: src, AccessHash: sp.AccessHash}, &tg.InputChannel{ChannelID: dst, AccessHash: dp.AccessHash}})
+		peers := []tg.InputChannelClass{&tg.InputChannel{ChannelID: src, AccessHash: sp.AccessHash}}
+		if src != dst {
+			peers = append(peers, &tg.InputChannel{ChannelID: dst, AccessHash: dp.AccessHash})
+		}
+		r, err := api.ChannelsGetChannels(ctx, peers)
 		if err != nil {
 			return err
 		}
@@ -153,8 +161,11 @@ func runChannelForward(ctx context.Context, e *extension.Extension, sources []in
 				}
 			}
 		}
-		if source == nil || source.Forum || (!source.Broadcast && !source.Megagroup) {
-			return fmt.Errorf("source %d must be an accessible broadcast channel or non-forum supergroup; use clone mode for forums", src)
+		if source == nil || (!source.Broadcast && !source.Megagroup) {
+			return fmt.Errorf("source %d must be an accessible channel or supergroup", src)
+		}
+		if source.Forum != (o.fromTopic > 0) {
+			return fmt.Errorf("source %d: forum sources require --from-topic; ordinary channels/groups do not accept it", src)
 		}
 		if dest == nil || !dest.Forum || !dest.Megagroup {
 			return fmt.Errorf("destination %d is not an accessible supergroup forum", dst)
@@ -162,16 +173,28 @@ func runChannelForward(ctx context.Context, e *extension.Extension, sources []in
 		if source.Noforwards && o.apply {
 			return fmt.Errorf("source %d has protected content; forwarding is not permitted", src)
 		}
+		sourceTitle := source.Title
+		if o.fromTopic > 0 {
+			known, err := topics(ctx, api, sp)
+			if err != nil {
+				return fmt.Errorf("source topics: %w", err)
+			}
+			t, ok := known[o.fromTopic]
+			if !ok {
+				return fmt.Errorf("source topic %d not found", o.fromTopic)
+			}
+			sourceTitle = t.Title
+		}
 		if o.auto {
-			if err := validTitle(source.Title); err != nil {
+			if err := validTitle(sourceTitle); err != nil {
 				return err
 			}
-			if names[source.Title] {
-				return fmt.Errorf("multiple sources share title %q; run separately using distinct --title values", source.Title)
+			if names[sourceTitle] {
+				return fmt.Errorf("multiple sources share title %q; run separately using distinct --title values", sourceTitle)
 			}
-			names[source.Title] = true
+			names[sourceTitle] = true
 		}
-		inputs = append(inputs, channelSource{sp, source.Title, source.Noforwards})
+		inputs = append(inputs, channelSource{sp, sourceTitle, source.Noforwards})
 	}
 	if o.apply {
 		lock := filepath.Join(e.Config().DataDir, fmt.Sprintf("local-%d-%d.lock", self.ID, dst))
@@ -190,13 +213,6 @@ func runChannelForward(ctx context.Context, e *extension.Extension, sources []in
 		}
 	}
 	return nil
-}
-
-type mediaRow struct {
-	item item
-	name string
-	size int64
-	kind string
 }
 
 func messageMedia(m *tg.Message) (string, int64, string, bool) {
@@ -222,13 +238,19 @@ func messageMedia(m *tg.Message) (string, int64, string, bool) {
 		return "", -1, "message", false
 	}
 }
-func scanChannel(ctx context.Context, api *tg.Client, sp *tg.InputPeerChannel, last int, o forwardOptions) ([]mediaRow, error) {
+func scanChannel(ctx context.Context, api *tg.Client, sp *tg.InputPeerChannel, last, window int, done map[int]bool, o forwardOptions) ([]mediaRow, error) {
 	var rows []mediaRow
 	offset := 0
 	pages := 0
 	seen := map[int]bool{}
 	for {
-		res, err := api.MessagesGetHistory(ctx, &tg.MessagesGetHistoryRequest{Peer: sp, OffsetID: offset, Limit: 100})
+		var res tg.MessagesMessagesClass
+		var err error
+		if o.fromTopic > 1 {
+			res, err = api.MessagesGetReplies(ctx, &tg.MessagesGetRepliesRequest{Peer: sp, MsgID: o.fromTopic, OffsetID: offset, Limit: 100})
+		} else {
+			res, err = api.MessagesGetHistory(ctx, &tg.MessagesGetHistoryRequest{Peer: sp, OffsetID: offset, Limit: 100})
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -256,13 +278,28 @@ func scanChannel(ctx context.Context, api *tg.Client, sp *tg.InputPeerChannel, l
 			if id > 0 && (min == 0 || id < min) {
 				min = id
 			}
-			if id <= last || seen[id] {
+			if id <= last || seen[id] || done[id] || (window > 0 && id > window) {
 				continue
 			}
 			seen[id] = true
 			m, ok := raw.(*tg.Message)
 			if !ok {
 				continue
+			}
+			if o.fromTopic == 1 {
+				// General is not an ordinary reply thread. Exclude all other forum topics.
+				if h, ok := m.ReplyTo.(*tg.MessageReplyHeader); ok && h.ForumTopic {
+					t := h.ReplyToTopID
+					if t == 0 {
+						t = h.ReplyToMsgID
+					}
+					if t == 0 {
+						return nil, fmt.Errorf("unknown topic for message %d", id)
+					}
+					if t != 1 {
+						continue
+					}
+				}
 			}
 			name, size, kind, media := messageMedia(m)
 			if !o.all && (!media || !o.filter.matches(name, size)) {
@@ -285,7 +322,6 @@ func scanChannel(ctx context.Context, api *tg.Client, sp *tg.InputPeerChannel, l
 		}
 		offset = min
 	}
-	sort.Slice(rows, func(i, j int) bool { return rows[i].item.ID < rows[j].item.ID })
 	return rows, nil
 }
 func forwardOneChannel(ctx context.Context, api *tg.Client, dataDir string, account int64, input channelSource, dp *tg.InputPeerChannel, o forwardOptions, usedTargets map[int]int64) error {
@@ -299,7 +335,7 @@ func forwardOneChannel(ctx context.Context, api *tg.Client, dataDir string, acco
 	if o.topic != 0 {
 		selector = fmt.Sprintf("id:%d", o.topic)
 	}
-	scope := forwardScope{account, src, dst, selector, o.newTopic, o.all, o.keepAuthor, o.filter}
+	scope := forwardScope{Account: account, Source: src, Destination: dst, Selector: selector, New: o.newTopic, All: o.all, KeepAuthor: o.keepAuthor, Filter: o.filter, FromTopic: o.fromTopic}
 	path := o.statePath
 	if path == "" {
 		path = filepath.Join(dataDir, forwardStateName(scope))
@@ -308,7 +344,7 @@ func forwardOneChannel(ctx context.Context, api *tg.Client, dataDir string, acco
 	if err != nil {
 		return err
 	}
-	fmt.Printf("Source: %q (%d) -> forum %d\nState: %s\n", input.title, src, dst, path)
+	fmt.Printf("Source: %q (chat %d, topic %d) -> forum %d; sort %s\nState: %s\n", input.title, src, o.fromTopic, dst, o.order, path)
 	if input.protected {
 		fmt.Println("Protected source: preview only; forwarding is not permitted.")
 	}
@@ -333,6 +369,11 @@ func forwardOneChannel(ctx context.Context, api *tg.Client, dataDir string, acco
 		}
 	} else if !os.IsNotExist(err) {
 		return err
+	}
+	if !o.listAll {
+		if err := s.checkOrder(o.order); err != nil {
+			return err
+		}
 	}
 	if s.Creating {
 		return fmt.Errorf("unresolved topic creation: inspect destination and recover state as described in README")
@@ -363,6 +404,9 @@ func forwardOneChannel(ctx context.Context, api *tg.Client, dataDir string, acco
 		}
 	}
 	if target > 0 {
+		if src == dst && target == o.fromTopic {
+			return fmt.Errorf("source and destination topics must be different; use --new or another title/ID")
+		}
 		if previous, ok := usedTargets[target]; ok && previous != src {
 			return fmt.Errorf("sources %d and %d map to the same destination topic %d; run separately and check mapping", previous, src, target)
 		}
@@ -378,22 +422,24 @@ func forwardOneChannel(ctx context.Context, api *tg.Client, dataDir string, acco
 	} else {
 		fmt.Printf("Destination topic NEW %q\n", title)
 	}
-	last := s.Last
+	last, window, done := s.Last, s.Window, s.Done
 	if o.listAll {
-		last = 0
+		last, window, done = 0, 0, nil
 	}
-	rows, err := scanChannel(ctx, api, input.peer, last, o)
+	rows, err := scanChannel(ctx, api, input.peer, last, window, done, o)
+	if err != nil {
+		return err
+	}
+	work, ordered, err := planForward(rows, o.order, o.limit)
 	if err != nil {
 		return err
 	}
 	if o.list || o.listAll {
 		fmt.Println("Message ID\tBytes\tType\tFilename")
 	}
-	items := make([]item, 0, len(rows))
 	var bytes int64
 	unknown := 0
-	for _, r := range rows {
-		items = append(items, r.item)
+	for _, r := range ordered {
 		if r.size >= 0 {
 			bytes += r.size
 		} else if r.name != "" {
@@ -403,11 +449,7 @@ func forwardOneChannel(ctx context.Context, api *tg.Client, dataDir string, acco
 			fmt.Printf("%d\t%d\t%s\t%q\n", r.item.ID, r.size, r.kind, r.name)
 		}
 	}
-	work, err := batches(items, o.limit)
-	if err != nil {
-		return err
-	}
-	fmt.Printf("Selected %d messages in %d batches; %.2f MiB known size, %d media with unknown size\n", len(items), len(work), float64(bytes)/1048576, unknown)
+	fmt.Printf("Selected %d messages in %d batches; %.2f MiB known size, %d media with unknown size\n", len(ordered), len(work), float64(bytes)/1048576, unknown)
 	if !o.apply {
 		fmt.Println("Preview only. Use --apply to execute.")
 		return nil
@@ -447,6 +489,16 @@ func forwardOneChannel(ctx context.Context, api *tg.Client, dataDir string, acco
 			return err
 		}
 	}
+	if o.order == "name" && s.Window == 0 && len(rows) > 0 {
+		for _, r := range rows {
+			if r.item.ID > s.Window {
+				s.Window = r.item.ID
+			}
+		}
+		if err = save(path, &s); err != nil {
+			return err
+		}
+	}
 	send := func(b batch) error {
 		ids := make([]int64, len(b.IDs))
 		for i, id := range b.IDs {
@@ -454,7 +506,7 @@ func forwardOneChannel(ctx context.Context, api *tg.Client, dataDir string, acco
 		}
 		return sendForwardBatch(ctx, api, input.peer, dp, s.Target, b.IDs, ids, o.keepAuthor)
 	}
-	commit := func(b batch) error { s.Last = b.IDs[len(b.IDs)-1]; s.Pending = nil; return save(path, &s) }
+	commit := func(b batch) error { s.commitBatch(b); return save(path, &s) }
 	if s.Pending != nil {
 		b := *s.Pending
 		if o.retry {
@@ -472,7 +524,7 @@ func forwardOneChannel(ctx context.Context, api *tg.Client, dataDir string, acco
 	for _, b := range work {
 		ids := b.IDs[:0]
 		for _, id := range b.IDs {
-			if id > s.Last {
+			if !s.completed(id) {
 				ids = append(ids, id)
 			}
 		}
@@ -490,8 +542,14 @@ func forwardOneChannel(ctx context.Context, api *tg.Client, dataDir string, acco
 		if err = commit(b); err != nil {
 			return err
 		}
-		fmt.Printf("Forwarded %d messages -> topic %d; checkpoint %d\n", len(ids), s.Target, s.Last)
+		fmt.Printf("Forwarded %d messages -> topic %d\n", len(ids), s.Target)
 		if err = waitLocal(ctx, o.delay); err != nil {
+			return err
+		}
+	}
+	if s.Window > 0 {
+		s.finishWindow()
+		if err = save(path, &s); err != nil {
 			return err
 		}
 	}

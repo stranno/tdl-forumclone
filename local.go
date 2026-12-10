@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -43,6 +44,8 @@ type localOptions struct {
 	topic, threads, limit                                            int
 	folders, apply, newTopic, noRecursive, photo, notify, noProgress bool
 	delay                                                            time.Duration
+	video, document, ffprobe                                         bool
+	probePath                                                        string
 }
 
 func localCommand(mode string, args []string) error {
@@ -69,6 +72,9 @@ func localCommand(mode string, args []string) error {
 		f.IntVar(&o.limit, "l", 1, "simultaneous file uploads (1-8)")
 		f.StringVar(&o.caption, "caption", "", "plain text caption for each file")
 		f.BoolVar(&o.photo, "photo", false, "upload supported JPEG/PNG images as photos (may be recompressed)")
+		f.BoolVar(&o.video, "video", false, "require every file to be a video; use ffprobe if available")
+		f.BoolVar(&o.document, "document", false, "force every file to be sent as a document")
+		f.BoolVar(&o.ffprobe, "ffprobe", false, "use ffprobe for video metadata (requires ffprobe in PATH)")
 		f.BoolVar(&o.notify, "notify", false, "send notifications (default silent)")
 		f.BoolVar(&o.noProgress, "no-progress", false, "hide periodic transfer progress")
 	}
@@ -99,6 +105,18 @@ func localCommand(mode string, args []string) error {
 	} else {
 		if len(o.paths) == 0 || o.threads < 1 || o.threads > 32 || o.limit < 1 || o.limit > 8 || o.topic < 0 || !utf8.ValidString(o.caption) || utf8.RuneCountInString(o.caption) > 1024 {
 			return errors.New("invalid upload options; use upload --help")
+		}
+		if err := validateMediaFlags(o.video, o.document, o.photo, o.ffprobe); err != nil {
+			return err
+		}
+		if o.video || o.ffprobe {
+			o.probePath, err = exec.LookPath("ffprobe")
+			if err != nil && o.ffprobe {
+				return fmt.Errorf("--ffprobe requires ffprobe in PATH: %w", err)
+			}
+			if err != nil {
+				o.probePath = ""
+			}
 		}
 		if o.folders {
 			if o.title != "" || o.topic != 0 || len(o.paths) != 1 {
@@ -246,6 +264,29 @@ func runLocal(ctx context.Context, e *extension.Extension, dst int64, mode strin
 		}
 	}
 	fmt.Printf("Plan: %d topics, %d files, %.2f MiB\n", len(plans), count, float64(size)/1048576)
+	// Strict video mode validates every file before creating topics or uploading.
+	// Cache only small metadata records, not the contents of the files.
+	prepared := make(map[string]localMedia)
+	if mode == "upload" && o.video {
+		for _, p := range plans {
+			for _, file := range p.Files {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				f, err := os.Open(file.Path)
+				if err != nil {
+					return err
+				}
+				m, err := inspectLocalMedia(ctx, f, file, o)
+				f.Close()
+				if err != nil {
+					return fmt.Errorf("%s: %w", file.Path, err)
+				}
+				prepared[file.Path] = m
+				fmt.Printf("  Video: %q (%dx%d, %.3fs, %s)\n", file.Path, m.video.Width, m.video.Height, m.video.Duration, m.mime)
+			}
+		}
+	}
 	if !o.apply {
 		fmt.Println("Preview only. Use --apply to execute.")
 		return nil
@@ -296,7 +337,7 @@ func runLocal(ctx context.Context, e *extension.Extension, dst int64, mode strin
 			for j := start; j < end; j++ {
 				j := j
 				wg.Add(1)
-				go func() { defer wg.Done(); results[j-start] = uploadLocal(ctx, rpc, dp, p.ID, p.Files[j], o) }()
+				go func() { defer wg.Done(); results[j-start] = uploadLocal(ctx, rpc, dp, p.ID, p.Files[j], o, prepared) }()
 			}
 			wg.Wait()
 			var failed []error
@@ -345,7 +386,63 @@ func (p *uploadProgress) Chunk(ctx context.Context, s uploader.ProgressState) er
 	}
 	return nil
 }
-func uploadLocal(ctx context.Context, rpc *tg.Client, dp *tg.InputPeerChannel, topic int, planned localFile, o localOptions) error {
+
+type localMedia struct {
+	mime      string
+	video     *videoInfo
+	forceFile bool
+}
+
+func inspectLocalMedia(ctx context.Context, f *os.File, planned localFile, o localOptions) (localMedia, error) {
+	info, err := f.Stat()
+	if err != nil {
+		return localMedia{}, err
+	}
+	if !info.Mode().IsRegular() || info.Size() != planned.Size || info.ModTime().UnixNano() != planned.ModTime {
+		return localMedia{}, errors.New("file changed since preview")
+	}
+	mime, err := mimetype.DetectReader(f)
+	if err != nil {
+		return localMedia{}, err
+	}
+	m := localMedia{mime: mime.String()}
+	if o.document {
+		m.forceFile = true
+		return m, nil
+	}
+	if o.probePath != "" && (o.video || videoCandidate(planned.Path, m.mime)) {
+		v, err := probeVideo(ctx, o.probePath, planned.Path, m.mime)
+		if err == nil {
+			v.Streaming = v.MIME == "video/mp4" && mp4FastStart(f, info.Size())
+			m.mime = v.MIME
+			m.video = &v
+			return m, nil
+		}
+		if ctx.Err() != nil {
+			return m, ctx.Err()
+		}
+		if o.video {
+			return m, err
+		}
+		fmt.Printf("Warning: %q: %v; sending as document\n", planned.Path, err)
+		m.forceFile = true
+		return m, nil
+	}
+	if mediautil.IsVideo(m.mime) {
+		if _, err = f.Seek(0, io.SeekStart); err != nil {
+			return m, err
+		}
+		if dur, w, h, e := mediautil.GetMP4Info(f); e == nil && w > 0 && h > 0 && (!o.video || dur > 0) {
+			m.video = &videoInfo{Duration: float64(dur), Width: int(w), Height: int(h), MIME: m.mime, Streaming: true}
+		}
+	}
+	if o.video && m.video == nil {
+		return m, errors.New("cannot read video metadata; install ffprobe in PATH and retry with --video --ffprobe")
+	}
+	return m, nil
+}
+
+func uploadLocal(ctx context.Context, rpc *tg.Client, dp *tg.InputPeerChannel, topic int, planned localFile, o localOptions, prepared map[string]localMedia) error {
 	f, err := os.Open(planned.Path)
 	if err != nil {
 		return err
@@ -359,19 +456,18 @@ func uploadLocal(ctx context.Context, rpc *tg.Client, dp *tg.InputPeerChannel, t
 		return errors.New("file changed since preview")
 	}
 	name := filepath.Base(planned.Path)
-	mime, err := mimetype.DetectReader(f)
-	if err != nil {
-		return err
-	}
-	mt := mime.String()
-	attrs := []tg.DocumentAttributeClass{&tg.DocumentAttributeFilename{FileName: name}}
-	if mediautil.IsVideo(mt) {
-		if _, err = f.Seek(0, io.SeekStart); err != nil {
+	m, ok := prepared[planned.Path]
+	if !ok {
+		m, err = inspectLocalMedia(ctx, f, planned, o)
+		if err != nil {
 			return err
 		}
-		if dur, w, h, e := mediautil.GetMP4Info(f); e == nil && w > 0 && h > 0 {
-			attrs = append(attrs, &tg.DocumentAttributeVideo{Duration: float64(dur), W: int(w), H: int(h), SupportsStreaming: true})
-		}
+	}
+	mt := m.mime
+	attrs := []tg.DocumentAttributeClass{&tg.DocumentAttributeFilename{FileName: name}}
+	if m.video != nil {
+		v := m.video
+		attrs = append(attrs, &tg.DocumentAttributeVideo{Duration: v.Duration, W: v.Width, H: v.Height, SupportsStreaming: v.Streaming})
 	}
 	if _, err = f.Seek(0, io.SeekStart); err != nil {
 		return err
@@ -389,8 +485,8 @@ func uploadLocal(ctx context.Context, rpc *tg.Client, dp *tg.InputPeerChannel, t
 	if info.Size() != planned.Size || info.ModTime().UnixNano() != planned.ModTime {
 		return errors.New("file changed during transfer; not sending")
 	}
-	var media tg.InputMediaClass = &tg.InputMediaUploadedDocument{File: input, MimeType: mt, Attributes: attrs}
-	if o.photo && (mt == "image/jpeg" || mt == "image/png") {
+	var media tg.InputMediaClass = &tg.InputMediaUploadedDocument{File: input, MimeType: mt, Attributes: attrs, ForceFile: m.forceFile, NosoundVideo: m.video != nil && (o.video || m.video.NoSound)}
+	if o.photo && !m.forceFile && m.video == nil && (mt == "image/jpeg" || mt == "image/png") {
 		media = &tg.InputMediaUploadedPhoto{File: input}
 	}
 	rid, err := freshRandomID()

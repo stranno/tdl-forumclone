@@ -120,6 +120,7 @@ type forwardScope struct {
 	All         bool          `json:"all"`
 	KeepAuthor  bool          `json:"keep_author"`
 	Filter      forwardFilter `json:"filter"`
+	FromTopic   int           `json:"from_topic,omitempty"`
 }
 type channelState struct {
 	Scope    forwardScope `json:"scope"`
@@ -128,22 +129,36 @@ type channelState struct {
 	Creating bool         `json:"creating_topic"`
 	Last     int          `json:"last_message"`
 	Pending  *batch       `json:"pending_batch,omitempty"`
+	Window   int          `json:"name_window,omitempty"`
+	Done     map[int]bool `json:"name_done,omitempty"`
 }
 
 func forwardStateName(s forwardScope) string {
 	// Filters/author are deliberately not in the filename: a changed filter must
 	// fail the scope check, rather than silently start a duplicate migration.
-	hash := sha256.Sum256([]byte(fmt.Sprintf("%s/%t", s.Selector, s.New)))
+	key := fmt.Sprintf("%s/%t", s.Selector, s.New)
+	if s.FromTopic > 0 {
+		key += fmt.Sprintf("/from-topic:%d", s.FromTopic)
+	}
+	hash := sha256.Sum256([]byte(key))
 	return fmt.Sprintf("forward-%d-%d-%d-%x.json", s.Account, s.Source, s.Destination, hash[:12])
 }
 func (s channelState) check(scope forwardScope) error {
 	if s.Scope != scope || s.Seed == 0 || s.Target < 0 || s.Last < 0 {
 		return fmt.Errorf("state does not match account/source/destination/selection/filter/options or is invalid")
 	}
+	if s.Window < 0 || (s.Window != 0 && s.Window <= s.Last) || (s.Window == 0 && len(s.Done) != 0) {
+		return fmt.Errorf("invalid name-order checkpoint")
+	}
+	for id, yes := range s.Done {
+		if !yes || id <= s.Last || id > s.Window {
+			return fmt.Errorf("invalid completed name-order message %d", id)
+		}
+	}
 	if s.Creating && s.Target != 0 {
 		return fmt.Errorf("invalid creation checkpoint")
 	}
-	if s.Target == 0 && (s.Last != 0 || s.Pending != nil) {
+	if s.Target == 0 && (s.Last != 0 || s.Pending != nil || s.Window != 0) {
 		return fmt.Errorf("missing destination for checkpoint")
 	}
 	if s.Pending != nil {
@@ -153,7 +168,7 @@ func (s channelState) check(scope forwardScope) error {
 		}
 		last := s.Last
 		for _, id := range b.IDs {
-			if id <= last {
+			if id <= last || s.Done[id] || (s.Window > 0 && id > s.Window) {
 				return fmt.Errorf("invalid pending message order")
 			}
 			last = id
@@ -163,4 +178,140 @@ func (s channelState) check(scope forwardScope) error {
 }
 func (s channelState) messageRandomID(id int) int64 {
 	return randomID(s.Scope.Account, s.Scope.Source, s.Scope.Destination, fmt.Sprintf("channel-forward-v3/%d/%d", s.Seed, s.Target), id)
+}
+
+// Date checkpoints remain compatible with older versions. An in-progress name
+// window must be finished in name order before changing order.
+func (s channelState) checkOrder(order string) error {
+	if s.Window > 0 && order != "name" {
+		return fmt.Errorf("resume active name-order window with --sort name")
+	}
+	if s.Window == 0 && s.Pending != nil && order != "date" {
+		return fmt.Errorf("recover pending chronological batch with --sort date first")
+	}
+	return nil
+}
+func (s channelState) completed(id int) bool { return id <= s.Last || s.Done[id] }
+func (s *channelState) commitBatch(b batch) {
+	if s.Window > 0 {
+		if s.Done == nil {
+			s.Done = make(map[int]bool)
+		}
+		for _, id := range b.IDs {
+			s.Done[id] = true
+		}
+	} else {
+		s.Last = b.IDs[len(b.IDs)-1]
+	}
+	s.Pending = nil
+}
+func (s *channelState) finishWindow() {
+	if s.Window > 0 {
+		s.Last = s.Window
+		s.Window = 0
+		s.Done = nil
+	}
+}
+
+type mediaRow struct {
+	item item
+	name string
+	size int64
+	kind string
+}
+
+// Compare digit runs by magnitude without converting to fixed-width integers.
+// Leading zeros and letter case are ignored; message ID breaks equivalent names.
+func naturalCompare(a, b string) int {
+	a, b = strings.ToLower(a), strings.ToLower(b)
+	digit := func(c byte) bool { return c >= '0' && c <= '9' }
+	for len(a) > 0 && len(b) > 0 {
+		if digit(a[0]) && digit(b[0]) {
+			i, j := 0, 0
+			for i < len(a) && digit(a[i]) {
+				i++
+			}
+			for j < len(b) && digit(b[j]) {
+				j++
+			}
+			x, y := strings.TrimLeft(a[:i], "0"), strings.TrimLeft(b[:j], "0")
+			if len(x) < len(y) {
+				return -1
+			}
+			if len(x) > len(y) {
+				return 1
+			}
+			if c := strings.Compare(x, y); c != 0 {
+				return c
+			}
+			a, b = a[i:], b[j:]
+			continue
+		}
+		if a[0] < b[0] {
+			return -1
+		}
+		if a[0] > b[0] {
+			return 1
+		}
+		a, b = a[1:], b[1:]
+	}
+	return strings.Compare(a, b)
+}
+
+// Keep albums atomic and their internal ID order unchanged. In name mode send
+// each ordinary message separately: MTProto need not respect arbitrary ID order.
+func planForward(rows []mediaRow, order string, limit int) ([]batch, []mediaRow, error) {
+	if order != "date" && order != "name" {
+		return nil, nil, fmt.Errorf("invalid sort")
+	}
+	items := make([]item, 0, len(rows))
+	byID := make(map[int]mediaRow, len(rows))
+	for _, r := range rows {
+		items = append(items, r.item)
+		byID[r.item.ID] = r
+	}
+	if order == "name" {
+		limit = 1
+	}
+	work, err := batches(items, limit)
+	if err != nil {
+		return nil, nil, err
+	}
+	if order == "name" {
+		type keyed struct {
+			b    batch
+			name string
+		}
+		groups := make([]keyed, 0, len(work))
+		for _, b := range work {
+			key := ""
+			for _, id := range b.IDs {
+				n := byID[id].name
+				if n != "" && (key == "" || naturalCompare(n, key) < 0) {
+					key = n
+				}
+			}
+			groups = append(groups, keyed{b, key})
+		}
+		sort.SliceStable(groups, func(i, j int) bool {
+			x, y := groups[i], groups[j]
+			if (x.name == "") != (y.name == "") {
+				return x.name != ""
+			}
+			if c := naturalCompare(x.name, y.name); c != 0 {
+				return c < 0
+			}
+			return x.b.IDs[0] < y.b.IDs[0]
+		})
+		for i, g := range groups {
+			work[i] = g.b
+		}
+	}
+	ordered := make([]mediaRow, 0, len(rows))
+	for _, b := range work {
+		for _, id := range b.IDs {
+			ordered = append(ordered, byID[id])
+		}
+	}
+	return work, ordered, nil
 }
