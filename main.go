@@ -33,6 +33,22 @@ var delay time.Duration
 var batchSize int
 
 func main() {
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "create", "upload":
+			if err := localCommand(os.Args[1], os.Args[2:]); err != nil {
+				die(err)
+			}
+			return
+		case "version", "--version":
+			fmt.Println("tdl-forumclone v0.2.0")
+			return
+		}
+	}
+	flag.Usage = func() {
+		fmt.Fprintln(os.Stderr, "tdl-forumclone v0.2.0\nUsage: tdl forumclone [clone flags] | create [flags] | upload [flags]\nUse create --help or upload --help for subcommands.\nClone flags:")
+		flag.PrintDefaults()
+	}
 	flag.StringVar(&from, "from", "", "source forum numeric ID")
 	flag.StringVar(&to, "to", "", "destination forum numeric ID")
 	flag.StringVar(&statePath, "state", "", "progress file (default: extension data directory)")

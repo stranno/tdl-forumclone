@@ -1,8 +1,8 @@
-# tdl-forumclone v0.1.0 (experimental)
+# tdl-forumclone v0.2.0 (experimental)
 
-Extensión nativa de TDL para recrear los temas de un supergrupo tipo foro en otro y reenviar sus archivos utilizando la sesión existente de TDL y MTProto. No requiere Telethon, bot ni descargar archivos. Código fuente original en Go. Usa tdl/extension v0.20.4 y gotd/td v0.140.0.
+Extensión nativa de TDL para recrear los temas de un supergrupo tipo foro en otro y reenviar sus archivos utilizando la sesión existente de TDL y MTProto. También crea temas individuales y sube archivos locales, creando temas a partir de carpetas. No requiere Telethon ni bot; la clonación remota no descarga archivos. Código fuente original en Go. Usa tdl/extension v0.20.4 y gotd/td v0.140.0.
 
-**Estado:** prototipo. Las pruebas unitarias independientes de red se han ejecutado. La compilación completa y las llamadas a Telegram no se han probado en el entorno de creación: no dispone de dependencias descargables ni acceso a Telegram. Verifica primero en dos grupos de prueba que administres y con contenido que tengas permiso para copiar.
+**Estado:** versión experimental. Las 13 pruebas de lógica local (6 previas y 7 nuevas) han pasado con Go 1.23.2. La compilación completa de v0.2.0 y las llamadas a Telegram no se han probado en el entorno de creación: necesita Go 1.25.8 y dependencias descargables. Verifica primero en dos grupos de prueba que administres y con contenido que tengas permiso para copiar.
 
 ## Compilar e instalar (Windows 10/11 x64)
 
@@ -50,6 +50,57 @@ Para otra sesión, utiliza `tdl -n mi_sesion forumclone ...` (las opciones globa
 | `--accept-pending` | Con `--apply`, marca como enviado un lote pendiente si verificaste manualmente todos sus mensajes. |
 
 **Elige `--all` y `--keep-author` desde la primera ejecución con `--apply`, incluso si empiezas por `--topics-only`.** Estas opciones forman parte del estado para que una reanudación no omita mensajes accidentalmente. Por ejemplo, para copiar texto y mantener la atribución: `tdl forumclone --from 1234567890 --to 9876543210 --all --keep-author --apply`.
+
+## Nuevos modos: creación y subida (v0.2.0)
+
+Los comandos anteriores de clonación siguen funcionando y conservan sus estados. Para los nuevos modos solo necesitas **un** grupo de destino con Temas habilitado. Como en la clonación, sin `--apply` se muestra una vista previa sin escribir en Telegram. Los títulos se buscan por coincidencia exacta y distinguen mayúsculas/minúsculas. Se reutiliza un tema existente de nombre único; si hay varios, la operación se detiene antes de crear o enviar.
+
+```powershell
+# Crear un tema individual y mostrar su ID; si ya existe, mostrar el ID existente.
+tdl forumclone create -c 9876543210 --title "Documentales" --apply
+# Crear otro tema aunque ya exista uno con el mismo título.
+tdl forumclone create -c 9876543210 --title "Documentales" --new --apply
+# Crear o reutilizar un tema, y subir un archivo.
+tdl forumclone upload -c 9876543210 --title "Documentales" -p "D:\Videos\documental.mp4" --apply
+# Subir todo el contenido de una carpeta (incluye subcarpetas).
+tdl forumclone upload -c 9876543210 --title "Documentales" -p "D:\Videos" --apply
+# Elegir un tema inequívocamente por su ID; 1 es General.
+tdl forumclone upload -c 9876543210 --topic 150 -p "D:\Videos" --apply
+# Un tema por cada subcarpeta inmediata, incluso si está vacía.
+tdl forumclone upload -c 9876543210 -p "D:\Coleccion" --folders-as-topics
+# Revisar la vista previa y ejecutar.
+tdl forumclone upload -c 9876543210 -p "D:\Coleccion" --folders-as-topics --apply
+# Varias rutas y subida paralela con ocho hilos por archivo, dos archivos simultáneos.
+tdl -n mi_sesion forumclone upload -c 9876543210 --title "Videos" -p "D:\Videos" -p "E:\Otros" -t 8 -l 2 --apply
+```
+
+En modo carpetas, cada subcarpeta inmediata determina un tema; los archivos de niveles más profundos se incluyen en ese mismo tema (Telegram no tiene subtemas anidados). Los archivos directamente dentro de la carpeta raíz van a un tema con el nombre de la raíz, que puedes cambiar con `--root-topic "Archivos sueltos"`. Si ese nombre coincide con una subcarpeta, la operación se detiene para evitar una mezcla accidental. Se crean también las subcarpetas vacías como temas vacíos. `--no-recursive` limita la búsqueda a un nivel dentro de cada tema.
+
+### Opciones nuevas
+
+| Opción | Función |
+|---|---|
+| `--title` | Título exacto del tema. Obligatorio para `create`; en `upload` se usa como alternativa a `--topic` o `--folders-as-topics`. |
+| `--new` | Solo `create`: crear un nuevo tema aunque exista uno de igual nombre. |
+| `-p`, `--path` | Ruta local. Repetir para varias rutas; en modo carpetas solo una raíz. |
+| `--topic ID` | Subir a un tema existente por ID, sin búsqueda por título. |
+| `--folders-as-topics` | Crear/reutilizar un tema por subcarpeta inmediata. |
+| `--root-topic` | Título para los archivos sueltos en la raíz. |
+| `--no-recursive` | No recorrer subdirectorios dentro de cada tema. |
+| `-t`, `--threads` | Hilos de transferencia por archivo (1–32, predeterminado 4). |
+| `-l`, `--limit` | Archivos simultáneos (1–8, predeterminado 1 para conservar el orden). |
+| `--caption` | Texto plano común para todos los archivos. Predeterminado: vacío. |
+| `--photo` | Enviar JPEG/PNG como fotos (Telegram puede recomprimirlas). Por defecto se envían archivos. |
+| `--notify` | Activar notificaciones; por defecto se envían en silencio. |
+| `--no-progress` | Ocultar las líneas de progreso. |
+| `--delay 2s` | Pausa entre creaciones y lotes de subida (predeterminado 1 segundo). |
+| `--apply` | Autoriza cambios. |
+
+Se usa el cliente del SDK de TDL, su pool de conexiones y el uploader de gotd con bloques de 512 KiB, sin iniciar un segundo proceso TDL ni otra sesión. Detecta el MIME y, cuando se puede leer el contenedor MP4, adjunta resolución/duración y marca el vídeo como reproducible en streaming. No convierte los archivos. No reproduce todas las funciones de `tdl up`: no hay expresiones de captions, miniaturas personalizadas, álbumes de archivos locales ni borrado tras subir. Las restricciones de tamaño, permisos y Premium las aplica Telegram.
+
+**La subida local no tiene todavía un registro persistente de archivos enviados.** Si repites `upload`, reutiliza los temas, pero volverá a subir los archivos. Si falla o se cancela, comprueba los mensajes ya enviados antes de repetir con los archivos restantes. Los registros de clonación anteriores no cambian. Las subidas se detienen tras el primer lote con errores; las que ya estuvieran en curso pueden haber terminado. No se eliminan archivos locales ni temas. El recorrido rechaza archivos vacíos, enlaces simbólicos y rutas inválidas. No ejecutes simultáneamente otra instancia de clonación/subida contra el mismo grupo. Si una ejecución de creación/subida muere dejando un directorio `local-<cuenta>-<grupo>.lock` en los datos de la extensión, elimina únicamente ese directorio después de comprobar que no hay otro proceso activo.
+
+Para probar, crea un grupo privado de prueba, un tema vacío y dos subcarpetas con archivos pequeños. Revisa la vista previa, ejecuta con `--apply`, verifica los temas e ID, y comprueba el contenido recibido. Prueba después `--topic`, `--photo` y un vídeo MP4. No pruebes inicialmente con toda una colección.
 
 ## Estado y recuperación
 
