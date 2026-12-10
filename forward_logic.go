@@ -3,15 +3,18 @@ package main
 import (
 	"crypto/sha256"
 	"fmt"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
 )
 
 type forwardFilter struct {
-	Extensions string `json:"extensions"`
-	Min        int64  `json:"min_bytes"`
-	Max        int64  `json:"max_bytes"`
+	Extensions      string `json:"extensions"`
+	Min             int64  `json:"min_bytes"`
+	Max             int64  `json:"max_bytes"`
+	MatchPatterns   string `json:"match_patterns,omitempty"`
+	ExcludePatterns string `json:"exclude_patterns,omitempty"`
 }
 
 func parseForwardFilter(ext string, min, max int64) (forwardFilter, error) {
@@ -39,7 +42,63 @@ func parseForwardFilter(ext string, min, max int64) (forwardFilter, error) {
 	return f, nil
 }
 
+// Keep the scope comparable and backwards compatible with v0.3.0 JSON.
+// A canonical, newline-separated string represents a set of glob patterns.
+func normalizeFilenamePatterns(patterns []string) (string, error) {
+	seen := map[string]bool{}
+	var normalized []string
+	for _, pattern := range patterns {
+		if pattern == "" || strings.ContainsAny(pattern, "/\r\n\x00") {
+			return "", fmt.Errorf("invalid filename glob %q: use a nonempty filename pattern, not a path", pattern)
+		}
+		pattern = strings.ToLower(pattern)
+		if _, err := path.Match(pattern, ""); err != nil {
+			return "", fmt.Errorf("invalid filename glob %q: %w", pattern, err)
+		}
+		if !seen[pattern] {
+			seen[pattern] = true
+			normalized = append(normalized, pattern)
+		}
+	}
+	sort.Strings(normalized)
+	return strings.Join(normalized, "\n"), nil
+}
+
+func (f forwardFilter) withPatterns(includes, excludes []string) (forwardFilter, error) {
+	var err error
+	f.MatchPatterns, err = normalizeFilenamePatterns(includes)
+	if err != nil {
+		return f, fmt.Errorf("--match: %w", err)
+	}
+	f.ExcludePatterns, err = normalizeFilenamePatterns(excludes)
+	if err != nil {
+		return f, fmt.Errorf("--exclude: %w", err)
+	}
+	return f, nil
+}
+
+func anyFilenamePattern(patterns, name string) bool {
+	if patterns == "" {
+		return false
+	}
+	for _, pattern := range strings.Split(patterns, "\n") {
+		if matched, err := path.Match(pattern, name); err == nil && matched {
+			return true
+		}
+	}
+	return false
+}
+
 func (f forwardFilter) matches(name string, size int64) bool {
+	if f.MatchPatterns != "" || f.ExcludePatterns != "" {
+		lower := strings.ToLower(name)
+		if f.MatchPatterns != "" && !anyFilenamePattern(f.MatchPatterns, lower) {
+			return false
+		}
+		if anyFilenamePattern(f.ExcludePatterns, lower) {
+			return false
+		}
+	}
 	if f.Extensions != "" {
 		ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(name)), ".")
 		if ext == "" || !strings.Contains(","+f.Extensions+",", ","+ext+",") {

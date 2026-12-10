@@ -1,4 +1,4 @@
-# tdl-forumclone v0.3.0 (experimental)
+# tdl-forumclone v0.3.1 (experimental)
 
 **English** | [Español](README.es.md)
 
@@ -6,7 +6,7 @@ A native [TDL](https://github.com/iyear/tdl) extension for recreating the topics
 
 No Telethon, bot, or additional Telegram login is required. Remote cloning does not download media to your computer. Written in Go, using `tdl/extension` v0.20.4 and `gotd/td` v0.140.0.
 
-**Status:** Experimental. v0.2.0 was successfully built and initially tested by the repository maintainer. In v0.3.0, all 19 dependency-free logic tests (13 existing and 6 new) passed with Go 1.23.2. The full v0.3.0 build and live Telegram behavior remain to be verified. Building requires Go 1.25.8 or later and access to dependencies. Test with small groups and content you have permission to copy.
+**Status:** Experimental. v0.2.0 was successfully built and initially tested by the repository maintainer. In v0.3.1, all 26 dependency-free logic tests (19 existing and 7 new) passed with Go 1.23.2. The full v0.3.1 build and live Telegram behavior remain to be verified. Building requires Go 1.25.8 or later and access to dependencies. Test with small groups and content you have permission to copy.
 
 ## Features
 
@@ -18,7 +18,7 @@ No Telethon, bot, or additional Telegram login is required. Remote cloning does 
 - Create individual topics or reuse existing topics by exact title.
 - Upload local files and folders, with automatic topic creation from subfolders.
 - Configure upload threads, concurrency, captions, and notifications.
-- Forward ordinary channels into newly created or existing topics, with optional file filters, inventory and incremental checkpoints.
+- Forward ordinary channels into newly created or existing topics, with optional extension, filename glob and size filters, inventory and incremental checkpoints.
 - Preview operations without making changes; `--apply` is required to write to Telegram.
 
 ## Build and installation (Windows 10/11 x64)
@@ -161,7 +161,7 @@ Local files and topics are never deleted. File discovery rejects empty files, sy
 
 For an initial test, use a private test group, an empty topic, and two subfolders containing small files. Review the preview, execute with `--apply`, and verify the topic IDs and received files. Then test `--topic`, `--photo`, and an MP4 video. Avoid starting with an entire collection.
 
-## Channel-to-topic forwarding (v0.3.0)
+## Channel-to-topic forwarding (v0.3.0+)
 
 The `forward` subcommand migrates a broadcast channel or non-forum supergroup into a single topic of an existing forum supergroup. Both chats must be in the authenticated account's dialog list. Use the existing clone mode for a source that is itself a forum. Numeric IDs from `tdl chat ls` (including `-100` IDs) are supported.
 
@@ -180,6 +180,10 @@ tdl forumclone forward --from 1234567890 --to 9876543210 --topic 150 --apply
 tdl forumclone forward --from 1234567890 --to 9876543210 --title "Videos" --filter "mp4,mkv" --min-size 104857600 --list --apply
 # Include text and retain attribution; use these same options on later runs.
 tdl forumclone forward --from 1234567890 --to 9876543210 --title "Archive" --all --keep-author --apply
+# Forward filenames beginning with "fiesta" (case-insensitive).
+tdl forumclone forward --from 1234567890 --to 9876543210 --title "Parties" --match "fiesta*" --apply
+# Preview several filename patterns, excluding previews and trailers.
+tdl forumclone forward --from 1234567890 --to 9876543210 --title "Selection" --match "fiesta*.mp4" --match "trip*.mkv" --exclude "*preview*" --exclude "*trailer*" --list-all
 # Inventory the full history even after a previous forwarding run.
 tdl forumclone forward --from 1234567890 --to 9876543210 --title "My channel" --list-all
 ```
@@ -197,6 +201,8 @@ tdl forumclone forward --from 1234567890 --to 9876543210 --title "My channel" --
 | `--list` | Print selected message IDs, byte sizes, types and file names, including when combined with `--apply`. By default selection starts after the saved checkpoint. |
 | `--list-all` | Preview the entire matching history, ignoring the checkpoint; cannot be combined with `--apply`. |
 | `--filter EXT,EXT` | Case-insensitive comma-separated filename extensions (leading dots optional). |
+| `--match GLOB` | Include filenames matching at least one glob (repeatable, case-insensitive). |
+| `--exclude GLOB` | Exclude filenames matching any glob (repeatable, case-insensitive; overrides inclusion). |
 | `--min-size BYTES`, `--max-size BYTES` | Inclusive byte limits; zero disables that limit. Unknown sizes are excluded when a size limit is active. |
 | `--all` | Include ordinary text and other message types; incompatible with file filters. |
 | `--keep-author` | Retain forwarding attribution; otherwise drop it. |
@@ -209,6 +215,12 @@ tdl forumclone forward --from 1234567890 --to 9876543210 --title "My channel" --
 Choose exactly one of `--title`, `--auto-title` or `--topic`. With multiple sources, run sequentially using `--auto-title`; each source has its own checkpoint. Use distinct titles or `--new` if existing destination topics should not be reused. The operation stops if a source and destination are identical, an exact title is ambiguous, a mapped topic is missing or closed, or the source disallows forwarding. Earlier sources may already have completed if a later one fails.
 
 Files are Telegram photos and documents (videos, audio, archives, etc.). No file payloads are downloaded. Photos use a synthetic `.jpg` filename and unknown size (`-1`); unnamed documents use a synthetic name without an extension. Filename filters cannot match unnamed documents by MIME type. Filters select individual messages, so a partially matching album may contain only its selected members. Without filters, complete selected albums are forwarded together in ascending message ID order. Captions are carried by Telegram's native forwarding. `--all` may encounter message types that Telegram refuses to forward; protected content is never bypassed. The scan lists metadata in memory, not file contents.
+
+### Filename wildcards (v0.3.1)
+
+Patterns match the entire displayed filename, not captions or directory paths. `*` matches zero or more characters, `?` matches one character, and `[0-9]` matches a character range. Use `fiesta*` for a prefix, `*fiesta*` for a substring, `*.mp4` for a suffix, and `fiesta*.mp4` to combine both. Quote patterns in PowerShell/CMD. To specify several patterns, repeat the flag; commas are literal filename characters, not separators. The include patterns are ORed, exclusions always take precedence, and extension and size filters must also match. With no `--match`, all filenames are eligible before exclusions and other filters. A backslash escapes the next character in a glob. Patterns are validated before connecting to Telegram. Synthetic photo/document names are the same names shown in the inventory.
+
+Existing v0.3.0 forwarding states are compatible if no glob filters are added. Pattern order, duplicate patterns and letter case do not change the stored scope; changing the actual pattern set does. An existing checkpoint rejects changed patterns instead of silently resuming a different selection or creating duplicates. For a different selection, choose a distinct destination topic (and a new state if needed); do not reuse an old checkpoint or delete it to resume.
 
 ### Forward progress and recovery
 

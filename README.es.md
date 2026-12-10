@@ -1,10 +1,10 @@
-# tdl-forumclone v0.3.0 (experimental)
+# tdl-forumclone v0.3.1 (experimental)
 
 [English](README.md) | **Español**
 
 Extensión nativa de TDL para recrear los temas de un supergrupo tipo foro en otro y reenviar sus archivos utilizando la sesión existente de TDL y MTProto. También crea temas individuales y sube archivos locales, creando temas a partir de carpetas. No requiere Telethon ni bot; la clonación remota no descarga archivos. Código fuente original en Go. Usa tdl/extension v0.20.4 y gotd/td v0.140.0.
 
-**Estado:** experimental. La compilación y el funcionamiento inicial de v0.2.0 fueron confirmados por el mantenedor. En v0.3.0 se han superado las 19 pruebas de lógica sin dependencias externas (13 anteriores y 6 nuevas) con Go 1.23.2. La compilación completa y el funcionamiento real de v0.3.0 con Telegram siguen pendientes de verificar. Para compilar se necesita Go 1.25.8 o posterior y acceso a las dependencias. Prueba primero con grupos pequeños y contenido que tengas permiso para copiar.
+**Estado:** experimental. La compilación y el funcionamiento inicial de v0.2.0 fueron confirmados por el mantenedor. En v0.3.1 se han superado las 26 pruebas de lógica sin dependencias externas (19 anteriores y 7 nuevas) con Go 1.23.2. La compilación completa y el funcionamiento real de v0.3.1 con Telegram siguen pendientes de verificar. Para compilar se necesita Go 1.25.8 o posterior y acceso a las dependencias. Prueba primero con grupos pequeños y contenido que tengas permiso para copiar.
 
 ## Compilar e instalar (Windows 10/11 x64)
 
@@ -104,7 +104,7 @@ Se usa el cliente del SDK de TDL, su pool de conexiones y el uploader de gotd co
 
 Para probar, crea un grupo privado de prueba, un tema vacío y dos subcarpetas con archivos pequeños. Revisa la vista previa, ejecuta con `--apply`, verifica los temas e ID, y comprueba el contenido recibido. Prueba después `--topic`, `--photo` y un vídeo MP4. No pruebes inicialmente con toda una colección.
 
-## Reenvío de canales a temas (v0.3.0)
+## Reenvío de canales a temas (v0.3.0+)
 
 El subcomando `forward` migra un canal convencional o supergrupo sin temas a un tema de un supergrupo de destino con Temas habilitado. Ambos deben aparecer en los diálogos de la cuenta autenticada. Para orígenes que ya tengan temas, utiliza el modo de clonación anterior. Se aceptan los ID numéricos de `tdl chat ls`, incluido el prefijo `-100`.
 
@@ -123,6 +123,10 @@ tdl forumclone forward --from 1234567890 --to 9876543210 --topic 150 --apply
 tdl forumclone forward --from 1234567890 --to 9876543210 --title "Videos" --filter "mp4,mkv" --min-size 104857600 --list --apply
 # Incluir texto y conservar la atribución original; mantener estas opciones al reanudar.
 tdl forumclone forward --from 1234567890 --to 9876543210 --title "Archivo" --all --keep-author --apply
+# Reenviar archivos que empiezan por "fiesta", sin distinguir mayúsculas.
+tdl forumclone forward --from 1234567890 --to 9876543210 --title "Fiestas" --match "fiesta*" --apply
+# Simular varios patrones, excluyendo previews y tráilers.
+tdl forumclone forward --from 1234567890 --to 9876543210 --title "Selección" --match "fiesta*.mp4" --match "viaje*.mkv" --exclude "*preview*" --exclude "*trailer*" --list-all
 # Inventariar todo el historial aunque ya haya archivos reenviados.
 tdl forumclone forward --from 1234567890 --to 9876543210 --title "Mi canal" --list-all
 ```
@@ -140,6 +144,8 @@ tdl forumclone forward --from 1234567890 --to 9876543210 --title "Mi canal" --li
 | `--list` | Mostrar ID de mensaje, tamaño en bytes, tipo y nombre antes del envío. También puede combinarse con `--apply`. Empieza después del punto de control guardado. |
 | `--list-all` | Inventariar todo el historial coincidente, ignorando el punto de control; no admite `--apply`. |
 | `--filter EXT,EXT` | Extensiones de archivo separadas por comas, sin distinguir mayúsculas (punto inicial opcional). |
+| `--match PATRON` | Incluir nombres que coincidan con al menos un patrón (repetible, sin distinguir mayúsculas). |
+| `--exclude PATRON` | Excluir nombres que coincidan con cualquier patrón (repetible, sin distinguir mayúsculas; prevalece sobre la inclusión). |
 | `--min-size BYTES`, `--max-size BYTES` | Límites inclusivos en bytes; cero desactiva el límite correspondiente. Los tamaños desconocidos se excluyen si hay un límite activo. |
 | `--all` | Incluir texto y otros mensajes ordinarios; incompatible con filtros de archivos. |
 | `--keep-author` | Conservar la atribución del reenvío; por defecto se elimina. |
@@ -152,6 +158,12 @@ tdl forumclone forward --from 1234567890 --to 9876543210 --title "Mi canal" --li
 Escoge exactamente una de `--title`, `--auto-title` o `--topic`. Con varios orígenes se procesan uno por uno, cada uno con su propio estado. Usa nombres diferentes o `--new` si no quieres reutilizar temas existentes. Se detiene si origen y destino coinciden, un título es ambiguo, falta un tema mapeado, está cerrado o el origen prohíbe reenviar. Si falla un canal, los anteriores pueden haber terminado ya.
 
 Se seleccionan fotos y documentos de Telegram (vídeos, audio, comprimidos, etc.), sin descargar los archivos. Las fotos reciben un nombre sintético `.jpg` y tamaño desconocido (`-1`); los documentos sin nombre reciben un nombre sintético sin extensión. Los filtros por extensión no deducen el nombre a partir del MIME. Los filtros seleccionan mensajes individualmente, así que un álbum parcialmente coincidente puede quedar reducido a sus elementos seleccionados. Sin filtros, los álbumes seleccionados completos se reenvían juntos, en orden ascendente de ID de mensaje. El reenvío nativo conserva los pies de foto. Con `--all`, Telegram puede rechazar ciertos tipos de mensaje. No se evaden restricciones de contenido protegido. El escaneo conserva metadatos en memoria, no los archivos.
+
+### Comodines en nombres de archivo (v0.3.1)
+
+Los patrones se aplican al nombre completo mostrado en el inventario, no a las descripciones ni a rutas. `*` coincide con cero o más caracteres, `?` con uno y `[0-9]` con un rango de caracteres. Usa `fiesta*` para un prefijo, `*fiesta*` para una subcadena, `*.mp4` para un sufijo y `fiesta*.mp4` para combinar ambos. Entrecomilla los patrones en PowerShell/CMD. Para indicar varios, repite el parámetro: las comas son caracteres literales, no separadores. Basta con cumplir uno de los patrones de inclusión; las exclusiones prevalecen y también deben cumplirse los filtros de extensión y tamaño. Si no se indica `--match`, todos los nombres son candidatos antes de aplicar exclusiones y otros filtros. La barra inversa escapa el siguiente carácter del patrón. Los patrones se validan antes de conectar con Telegram. Los nombres sintéticos de fotos y documentos son los mismos que muestra el inventario.
+
+Los registros de reenvío de v0.3.0 son compatibles si no se añaden comodines. El orden, los patrones duplicados y las diferencias de mayúsculas no cambian el ámbito del registro; cambiar el conjunto de patrones sí lo hace. Si existe un registro, se rechazan los patrones diferentes para no omitir archivos ni producir duplicados al reanudar. Para otra selección, utiliza un tema de destino diferente (y un estado nuevo si es necesario); no reutilices un registro anterior ni lo borres para reanudar.
 
 ### Progreso y recuperación del reenvío
 

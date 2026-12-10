@@ -16,7 +16,7 @@ import (
 )
 
 type forwardOptions struct {
-	sources                                                              pathFlags
+	sources, includes, excludes                                          pathFlags
 	to, title, statePath, ext                                            string
 	auto, newTopic, apply, all, keepAuthor, list, listAll, retry, accept bool
 	topic, limit                                                         int
@@ -36,6 +36,8 @@ func forwardCommand(args []string) error {
 	f.BoolVar(&o.newTopic, "new", false, "create a separate topic on first run; resume it on later runs")
 	f.BoolVar(&o.all, "all", false, "include ordinary text and other messages (incompatible with file filters)")
 	f.StringVar(&o.ext, "filter", "", "comma-separated file extensions, e.g. mp4,mkv,pdf")
+	f.Var(&o.includes, "match", "include filename glob (case-insensitive, repeatable; any match)")
+	f.Var(&o.excludes, "exclude", "exclude filename glob (case-insensitive, repeatable; any match)")
 	f.Int64Var(&o.min, "min-size", 0, "minimum document size in bytes")
 	f.Int64Var(&o.max, "max-size", 0, "maximum document size in bytes (0 = unlimited)")
 	f.BoolVar(&o.keepAuthor, "keep-author", false, "retain original attribution")
@@ -81,6 +83,10 @@ func forwardCommand(args []string) error {
 	}
 	var err error
 	o.filter, err = parseForwardFilter(o.ext, o.min, o.max)
+	if err != nil {
+		return err
+	}
+	o.filter, err = o.filter.withPatterns(o.includes, o.excludes)
 	if err != nil {
 		return err
 	}
