@@ -1,10 +1,10 @@
-# tdl-forumclone v0.3.2 (experimental)
+# tdl-forumclone v0.3.3 (experimental)
 
 [English](README.md) | **Español**
 
 Extensión nativa de TDL para recrear los temas de un supergrupo tipo foro en otro y reenviar sus archivos utilizando la sesión existente de TDL y MTProto. También crea temas individuales y sube archivos locales, creando temas a partir de carpetas. También permite reenviar canales y temas concretos a otros temas, incluso dentro del mismo foro, en orden cronológico o alfabético natural. No requiere Telethon ni bot; la clonación remota no descarga archivos. Código fuente original en Go. Usa tdl/extension v0.20.4 y gotd/td v0.140.0.
 
-**Estado:** experimental. El mantenedor ha confirmado el funcionamiento de las versiones hasta v0.3.1. En v0.3.2 se han superado 40 pruebas de lógica Go sin dependencias externas, incluyendo orden natural, álbumes, reanudación fuera de orden, aislamiento por tema y llamadas reales a FFprobe sobre MP4/MKV generados localmente. La compilación completa y el funcionamiento real de v0.3.2 con Telegram siguen pendientes de verificar. Para compilar se necesita Go 1.25.8 o posterior y acceso a las dependencias. Prueba primero con grupos pequeños y contenido que tengas permiso para copiar.
+**Estado:** experimental. El mantenedor ha confirmado la compilación y el funcionamiento de v0.3.2. En v0.3.3 se han superado 48 pruebas locales de lógica Go sin dependencias externas, incluyendo ocho nuevas de división binaria (límites, offsets, nombres, reconstrucción SHA-256, cancelación, fallos y orden de lotes). La compilación completa de v0.3.3 y la subida real de archivos grandes a Telegram siguen pendientes de verificar. Para compilar se necesita Go 1.25.8 o posterior y acceso a las dependencias. Prueba primero con grupos pequeños y contenido que tengas permiso para copiar.
 
 ## Compilar e instalar (Windows 10/11 x64)
 
@@ -91,6 +91,7 @@ En modo carpetas, cada subcarpeta inmediata determina un tema; los archivos de n
 | `--no-recursive` | No recorrer subdirectorios dentro de cada tema. |
 | `-t`, `--threads` | Hilos de transferencia por archivo (1–32, predeterminado 4). |
 | `-l`, `--limit` | Archivos simultáneos (1–8, predeterminado 1 para conservar el orden). |
+| `--split-size 2` / `--split-size 4` | Tamaño máximo del archivo o parte en GB decimales. Predeterminado 4; utiliza 2 para cuentas sin Premium. Los archivos que no superen el límite se mantienen intactos. |
 | `--caption` | Texto plano común para todos los archivos. Predeterminado: vacío. |
 | `--photo` | Enviar JPEG/PNG como fotos (Telegram puede recomprimirlas). Por defecto se envían archivos. |
 | `--video` | Modo estricto: valida todos los vídeos antes de crear temas o subirlos. Usa FFprobe si está disponible; si no, el analizador MP4 integrado. |
@@ -116,9 +117,34 @@ Comprueba la instalación con `ffprobe -version`. FFprobe no se incluye en el ej
 
 Se envían los atributos MTProto de vídeo con la duración, resolución y MIME reales; se solicita el tratamiento como vídeo en lugar de GIF para los vídeos sin audio. `--document` activa `force_file` y omite los atributos de vídeo. Con FFprobe, un MP4 solo se marca como apto para streaming si el átomo `moov` precede a los datos multimedia, una comprobación conservadora que no garantiza la reproducción. Sin los nuevos parámetros se mantiene el comportamiento MP4 anterior. No se recodifica, remultiplexa ni modifica ningún archivo local. Telegram decide la clasificación definitiva y puede generar versiones adicionales en el servidor; la reproducción depende del contenedor y los códecs. MP4 con H.264/AAC y faststart es la opción más compatible. MKV, WebM y otros formatos no tienen garantizada la reproducción integrada. Estos parámetros afectan únicamente al modo local `upload`, no a `tdl up` ni al reenvío en el servidor.
 
+### División binaria automática (v0.3.3)
+
+```powershell
+# Premium: dividir automáticamente archivos de más de 4.000.000.000 bytes (predeterminado).
+tdl forumclone upload -c 9876543210 --title "Archivo" -p "D:\Archivos" --apply
+# Sin Premium: dividir archivos de más de 2.000.000.000 bytes.
+tdl forumclone upload -c 9876543210 --title "Archivo" -p "D:\Archivos" --split-size 2 --apply
+# Vista previa del número de partes, sin subir archivos ni crear temas.
+tdl forumclone upload -c 9876543210 --title "Archivo" -p "D:\Archivos" --split-size 2
+```
+
+Solo se admiten los valores `2` y `4`, en GB decimales, no GiB. Indica `2` expresamente si la cuenta no tiene Premium: la extensión no detecta ni cambia automáticamente el límite según la suscripción. Telegram sigue aplicando las restricciones de la cuenta. Con `--split-size 4`, un archivo `pelicula.mp4` de 9.500.000.000 bytes se envía como `pelicula.mp4.001` (4 GB), `pelicula.mp4.002` (4 GB) y `pelicula.mp4.003` (1,5 GB). Un archivo que mida exactamente el límite se envía sin dividir, con su nombre original; no se generan partes finales vacías. Funciona con cualquier tipo de archivo, incluyendo comprimidos, ISO y documentos.
+
+Cada parte es un rango de bytes consecutivos que se lee directamente del original y se envía a través del uploader habitual. No se recodifica, comprime, modifica el original ni se generan archivos temporales. Las partes se envían como documentos genéricos (`application/octet-stream`, `force_file`), no como vídeos o fotos independientes, incluso con `--video`, `--photo` o `--ffprobe`. El modo estricto `--video` sigue validando el vídeo original antes de iniciar las subidas; para carpetas mixtas utiliza el modo predeterminado o `--ffprobe`. Los archivos sin dividir conservan su tratamiento multimedia habitual. Los parámetros de descripción, notificaciones e hilos se aplican a cada parte.
+
+El valor predeterminado `-l 1` conserva el orden lexicográfico existente de las rutas. Incluso con `-l` mayor que 1, cada archivo dividido actúa como barrera: terminan primero las subidas anteriores, se envían y confirman todas las partes consecutivamente y no se inician los archivos posteriores hasta terminar. Se aplica `--delay` entre partes y lotes. Los archivos ordinarios de un lote concurrente pueden seguir finalizando fuera de orden. La vista previa muestra el número de originales y de subidas resultantes. Solo afecta a `upload` local, incluido `--folders-as-topics`; el reenvío no cambia.
+
+Para recuperar el original, descarga todas las partes en una carpeta y concaténalas en orden numérico. Por ejemplo, desde el **Símbolo del sistema (CMD)**, no PowerShell:
+
+```cmd
+copy /b "pelicula.mp4.001"+"pelicula.mp4.002"+"pelicula.mp4.003" "pelicula.mp4"
+```
+
+También puedes usar la función Combinar archivos de 7-Zip (selecciona `.001`). Se conservan todos los bytes del original; puedes comparar SHA-256. Si una parte falla o se cancela, se detiene ese archivo y los lotes posteriores. Las partes confirmadas permanecen en Telegram. La subida local sigue sin tener estado persistente: repetir un archivo dividido interrumpido empieza de nuevo en `.001` y puede duplicar partes ya publicadas. No hay archivos temporales que limpiar.
+
 ### Implementación y limitaciones de subida local
 
-Se usa el cliente del SDK de TDL, su pool de conexiones y el uploader de gotd con bloques de 512 KiB, sin iniciar un segundo proceso TDL ni otra sesión. Detecta el MIME y, cuando se puede leer el contenedor MP4, adjunta resolución/duración y marca el vídeo como reproducible en streaming. No convierte los archivos. No reproduce todas las funciones de `tdl up`: no hay expresiones de captions, miniaturas personalizadas, álbumes de archivos locales ni borrado tras subir. Las restricciones de tamaño, permisos y Premium las aplica Telegram.
+Se usa el cliente del SDK de TDL, su pool de conexiones y el uploader de gotd con bloques de 512 KiB, sin iniciar un segundo proceso TDL ni otra sesión. Detecta el MIME y, cuando se puede leer el contenedor MP4, adjunta resolución/duración y marca el vídeo como reproducible en streaming. No convierte los archivos. No reproduce todas las funciones de `tdl up`: no hay expresiones de captions, miniaturas personalizadas, álbumes de archivos locales ni borrado tras subir. Los archivos que superen el límite se dividen automáticamente como se explica arriba; las restricciones de tamaño, permisos y Premium las sigue aplicando Telegram.
 
 **La subida local no tiene todavía un registro persistente de archivos enviados.** Si repites `upload`, reutiliza los temas, pero volverá a subir los archivos. Si falla o se cancela, comprueba los mensajes ya enviados antes de repetir con los archivos restantes. Los registros de clonación anteriores no cambian. Las subidas se detienen tras el primer lote con errores; las que ya estuvieran en curso pueden haber terminado. No se eliminan archivos locales ni temas. El recorrido rechaza archivos vacíos, enlaces simbólicos y rutas inválidas. No ejecutes simultáneamente otra instancia de clonación/subida contra el mismo grupo. Si una ejecución de creación/subida muere dejando un directorio `local-<cuenta>-<grupo>.lock` en los datos de la extensión, elimina únicamente ese directorio después de comprobar que no hay otro proceso activo.
 

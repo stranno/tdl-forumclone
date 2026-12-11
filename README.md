@@ -1,4 +1,4 @@
-# tdl-forumclone v0.3.2 (experimental)
+# tdl-forumclone v0.3.3 (experimental)
 
 **English** | [Español](README.es.md)
 
@@ -6,7 +6,7 @@ A native [TDL](https://github.com/iyear/tdl) extension for recreating the topics
 
 No Telethon, bot, or additional Telegram login is required. Remote cloning does not download media to your computer. Written in Go, using `tdl/extension` v0.20.4 and `gotd/td` v0.140.0.
 
-**Status:** Experimental. The repository maintainer reported that the versions through v0.3.1 were working. In v0.3.2, all 40 dependency-free Go logic tests passed locally, including tests for natural sorting, album grouping, interrupted name-order forwarding, topic-specific state isolation, and actual FFprobe calls on generated MP4/MKV files. The full v0.3.2 build and live Telegram behavior remain to be verified. Building requires Go 1.25.8 or later and access to dependencies. Test with small groups and content you have permission to copy.
+**Status:** Experimental. The maintainer has reported successful compilation and use of v0.3.2. In v0.3.3, 48 dependency-free Go logic tests passed locally, including eight new binary-splitting tests (size limits, offsets, names, SHA-256 round-trip, cancellation, failure and batch ordering). The full v0.3.3 build and live Telegram uploads of large files remain unverified. Building requires Go 1.25.8 or later and access to dependencies. Test with small groups and content you have permission to copy.
 
 ## Features
 
@@ -18,6 +18,7 @@ No Telethon, bot, or additional Telegram login is required. Remote cloning does 
 - Create individual topics or reuse existing topics by exact title.
 - Upload local files and folders, with automatic topic creation from subfolders.
 - Configure upload threads, concurrency, captions, notifications, and video/document classification, optionally using FFprobe.
+- Automatically split oversized local files into binary parts of 4 GB (default) or 2 GB (`--split-size 2`), streamed directly without temporary files.
 - Forward ordinary channels or individual forum topics into newly created or existing topics, with extension, filename glob and size filters, ordered inventory and incremental checkpoints.
 - Preview operations without making changes; `--apply` is required to write to Telegram.
 
@@ -136,6 +137,7 @@ If the root topic name matches an immediate subfolder name, the operation stops 
 | `--no-recursive` | Do not scan subdirectories within each topic. |
 | `-t`, `--threads` | Upload threads per file (1–32, default 4). |
 | `-l`, `--limit` | Concurrent files (1–8, default 1 to preserve order). |
+| `--split-size 2` / `--split-size 4` | Maximum local file/part size in decimal GB. Default 4; select 2 for non-Premium accounts. Files at or below the limit are unchanged. |
 | `--caption` | Shared plain-text caption for all files. Default: empty. |
 | `--photo` | Send JPEG/PNG files as photos (Telegram may recompress them). Default: upload as files. |
 | `--video` | Strict video mode: validate all files before creating topics or uploading; use FFprobe if available, otherwise the built-in MP4 parser. |
@@ -167,11 +169,36 @@ Run `ffprobe -version` to check availability. FFprobe is optional unless `--ffpr
 
 The extension sends Telegram video attributes with the actual duration, dimensions and MIME; it requests video rather than GIF treatment for silent videos. `--document` sends the MTProto `force_file` flag and omits video attributes. FFprobe-assisted uploads mark MP4 as streamable only when the `moov` box precedes media data; this is a conservative hint, not a playback guarantee. The default built-in MP4 behavior is unchanged when no new flags are used. No files are transcoded, remuxed or modified locally. Telegram decides final classification, may generate additional server-side versions, and client playback depends on format and codec. MP4 with H.264/AAC and faststart is the safest choice; MKV, WebM and other formats are not guaranteed to play inline. These flags affect local `upload` only, not the original `tdl up` or server-side forwarding.
 
+### Automatic binary splitting (v0.3.3)
+
+```powershell
+# Premium: split files larger than 4,000,000,000 bytes automatically (default).
+tdl forumclone upload -c 9876543210 --title "Archive" -p "D:\Files" --apply
+# Non-Premium: split files larger than 2,000,000,000 bytes.
+tdl forumclone upload -c 9876543210 --title "Archive" -p "D:\Files" --split-size 2 --apply
+# Preview the number of parts without uploading or creating topics.
+tdl forumclone upload -c 9876543210 --title "Archive" -p "D:\Files" --split-size 2
+```
+
+Only `2` and `4` are accepted; these are decimal GB, not GiB. Choose `2` explicitly for a non-Premium account: the extension does not automatically detect or switch the subscription limit. Telegram still enforces account-specific restrictions. With `--split-size 4`, a file of 9,500,000,000 bytes named `movie.mp4` is sent as `movie.mp4.001` (4 GB), `movie.mp4.002` (4 GB), and `movie.mp4.003` (1.5 GB). A file exactly at the limit is uploaded unchanged, with its original name; no empty trailing part is generated. The same applies to any file type, including archives, ISOs and documents.
+
+Parts are raw contiguous byte ranges streamed directly from the source file through the normal uploader. There is no transcoding, compression, temporary split file, or source modification. Each part is a generic document (`application/octet-stream`, forced file), not a standalone video or photo, even when `--video`, `--photo` or `--ffprobe` is used. Strict `--video` still validates the original file before any uploads; use the default mode or `--ffprobe` for mixed folders. Unsplit files retain their usual media handling. The normal caption, notification and thread settings apply to each part.
+
+The default `-l 1` preserves the existing lexicographic path order. Even with `-l` greater than 1, each split file is a barrier: earlier upload batches finish first, parts are uploaded and acknowledged sequentially, and later files cannot begin until all parts finish. The configured `--delay` applies between parts and batches. Ordinary unsplit files within concurrent batches may still finish out of order. Preview shows both source-file and resulting-upload counts. The split operation is local `upload` only, including `--folders-as-topics`; forwarding is unchanged.
+
+To restore the original, download all parts into the same folder and concatenate in numeric order. For example, from **Command Prompt (CMD)**, not PowerShell:
+
+```cmd
+copy /b "movie.mp4.001"+"movie.mp4.002"+"movie.mp4.003" "movie.mp4"
+```
+
+Alternatively, use 7-Zip's Combine files feature (select `.001`). The original bytes are preserved; compare SHA-256 if desired. A failed or cancelled part stops that file and later batches. Previously acknowledged parts stay in Telegram. Local uploads still have no persistent resume state, so rerunning an interrupted split file starts again at `.001` and can duplicate already published parts. No temporary files need cleanup.
+
 ### Local upload implementation and limitations
 
 The extension uses the TDL SDK client, its connection pool, and the gotd uploader with 512 KiB chunks. It does not launch a second TDL process or open a separate session. It detects MIME types and, when MP4 metadata can be read, adds video dimensions and duration and marks the video as streamable. Files are not transcoded.
 
-It does not reproduce every feature of `tdl up`: caption expressions, custom thumbnails, local file albums, and deletion after uploading are not supported. Telegram enforces file-size, permission, and Premium restrictions.
+It does not reproduce every feature of `tdl up`: caption expressions, custom thumbnails, local file albums, and deletion after uploading are not supported. Oversized files are split automatically as described above; Telegram still enforces file-size, permission, and Premium restrictions.
 
 **Local uploads do not yet have persistent transfer tracking.** Repeating `upload` reuses existing topics but uploads the files again. If interrupted or cancelled, inspect the messages already sent and retry only the remaining files. Existing cloning state is unaffected. Uploads stop after the first failed batch; other uploads already in flight may have completed.
 

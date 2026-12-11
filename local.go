@@ -46,6 +46,8 @@ type localOptions struct {
 	delay                                                            time.Duration
 	video, document, ffprobe                                         bool
 	probePath                                                        string
+	splitGB                                                          int
+	splitLimit                                                       int64
 }
 
 func localCommand(mode string, args []string) error {
@@ -75,6 +77,7 @@ func localCommand(mode string, args []string) error {
 		f.BoolVar(&o.video, "video", false, "require every file to be a video; use ffprobe if available")
 		f.BoolVar(&o.document, "document", false, "force every file to be sent as a document")
 		f.BoolVar(&o.ffprobe, "ffprobe", false, "use ffprobe for video metadata (requires ffprobe in PATH)")
+		f.IntVar(&o.splitGB, "split-size", 4, "split larger files into parts of 4 or 2 decimal GB")
 		f.BoolVar(&o.notify, "notify", false, "send notifications (default silent)")
 		f.BoolVar(&o.noProgress, "no-progress", false, "hide periodic transfer progress")
 	}
@@ -105,6 +108,10 @@ func localCommand(mode string, args []string) error {
 	} else {
 		if len(o.paths) == 0 || o.threads < 1 || o.threads > 32 || o.limit < 1 || o.limit > 8 || o.topic < 0 || !utf8.ValidString(o.caption) || utf8.RuneCountInString(o.caption) > 1024 {
 			return errors.New("invalid upload options; use upload --help")
+		}
+		o.splitLimit, err = splitByteLimit(o.splitGB)
+		if err != nil {
+			return err
 		}
 		if err := validateMediaFlags(o.video, o.document, o.photo, o.ffprobe); err != nil {
 			return err
@@ -229,7 +236,7 @@ func runLocal(ctx context.Context, e *extension.Extension, dst int64, mode strin
 		choices = append(choices, topicChoice{t.ID, t.Title, t.Closed})
 	}
 	count := 0
-	var size int64
+	var size, posts int64
 	for i := range plans {
 		p := &plans[i]
 		if p.ID != 0 {
@@ -261,9 +268,14 @@ func runLocal(ctx context.Context, e *extension.Extension, dst int64, mode strin
 		count += len(p.Files)
 		for _, f := range p.Files {
 			size += f.Size
+			parts := uploadPartCount(f.Size, o.splitLimit)
+			posts += parts
+			if parts > 1 {
+				fmt.Printf("    Split: %q -> %d documents (max %d bytes each)\n", f.Path, parts, o.splitLimit)
+			}
 		}
 	}
-	fmt.Printf("Plan: %d topics, %d files, %.2f MiB\n", len(plans), count, float64(size)/1048576)
+	fmt.Printf("Plan: %d topics, %d source files, %d uploads, %.2f MiB\n", len(plans), count, posts, float64(size)/1048576)
 	// Strict video mode validates every file before creating topics or uploading.
 	// Cache only small metadata records, not the contents of the files.
 	prepared := make(map[string]localMedia)
@@ -284,6 +296,9 @@ func runLocal(ctx context.Context, e *extension.Extension, dst int64, mode strin
 				}
 				prepared[file.Path] = m
 				fmt.Printf("  Video: %q (%dx%d, %.3fs, %s)\n", file.Path, m.video.Width, m.video.Height, m.video.Duration, m.mime)
+				if file.Size > o.splitLimit {
+					fmt.Println("    Oversized video: parts will be sent as binary documents.")
+				}
 			}
 		}
 	}
@@ -326,11 +341,8 @@ func runLocal(ctx context.Context, e *extension.Extension, dst int64, mode strin
 	rpc := pool.Default(ctx)
 	done := 0
 	for _, p := range plans {
-		for start := 0; start < len(p.Files); start += o.limit {
-			end := start + o.limit
-			if end > len(p.Files) {
-				end = len(p.Files)
-			}
+		for start := 0; start < len(p.Files); {
+			end := uploadBatchEnd(p.Files, start, o.limit, o.splitLimit)
 			// Wait for every in-flight job before reporting failures; no hidden errors.
 			results := make([]error, end-start)
 			var wg sync.WaitGroup
@@ -349,14 +361,15 @@ func runLocal(ctx context.Context, e *extension.Extension, dst int64, mode strin
 				}
 			}
 			if len(failed) > 0 {
-				return fmt.Errorf("%d/%d uploads confirmed; stopped (inspect destination before retrying): %w", done, count, errors.Join(failed...))
+				return fmt.Errorf("%d/%d source files fully confirmed; stopped (inspect destination for any completed parts before retrying): %w", done, count, errors.Join(failed...))
 			}
 			if err := waitLocal(ctx, o.delay); err != nil {
 				return err
 			}
+			start = end
 		}
 	}
-	fmt.Printf("Done: %d/%d uploads confirmed.\n", done, count)
+	fmt.Printf("Done: %d/%d source files fully confirmed (%d uploads).\n", done, count, posts)
 	return nil
 }
 
@@ -442,48 +455,70 @@ func inspectLocalMedia(ctx context.Context, f *os.File, planned localFile, o loc
 	return m, nil
 }
 
+func checkLocalFile(f *os.File, planned localFile) error {
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Size() != planned.Size || info.ModTime().UnixNano() != planned.ModTime {
+		return errors.New("file changed since preview or during transfer")
+	}
+	return nil
+}
+
 func uploadLocal(ctx context.Context, rpc *tg.Client, dp *tg.InputPeerChannel, topic int, planned localFile, o localOptions, prepared map[string]localMedia) error {
 	f, err := os.Open(planned.Path)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
+	if err := checkLocalFile(f, planned); err != nil {
 		return err
 	}
-	if !info.Mode().IsRegular() || info.Size() != planned.Size || info.ModTime().UnixNano() != planned.ModTime {
-		return errors.New("file changed since preview")
-	}
-	name := filepath.Base(planned.Path)
-	m, ok := prepared[planned.Path]
-	if !ok {
-		m, err = inspectLocalMedia(ctx, f, planned, o)
-		if err != nil {
-			return err
+
+	// Binary fragments are never playable videos or photos. Avoid probing them
+	// (strict video mode already validated the original during preflight).
+	m := localMedia{mime: "application/octet-stream", forceFile: true}
+	if planned.Size <= o.splitLimit {
+		var ok bool
+		m, ok = prepared[planned.Path]
+		if !ok {
+			m, err = inspectLocalMedia(ctx, f, planned, o)
+			if err != nil {
+				return err
+			}
 		}
 	}
+	return forEachUploadPart(ctx, planned, o.splitLimit, f, func(part uploadPart, reader io.Reader) error {
+		if err := checkLocalFile(f, planned); err != nil {
+			return err
+		}
+		if err := sendLocalPart(ctx, rpc, dp, topic, planned, f, part, reader, o, m); err != nil {
+			return err
+		}
+		if part.Number < part.Total {
+			return waitLocal(ctx, o.delay)
+		}
+		return nil
+	})
+}
+
+func sendLocalPart(ctx context.Context, rpc *tg.Client, dp *tg.InputPeerChannel, topic int, planned localFile, f *os.File, part uploadPart, reader io.Reader, o localOptions, m localMedia) error {
+	name := part.Name
 	mt := m.mime
 	attrs := []tg.DocumentAttributeClass{&tg.DocumentAttributeFilename{FileName: name}}
 	if m.video != nil {
 		v := m.video
 		attrs = append(attrs, &tg.DocumentAttributeVideo{Duration: v.Duration, W: v.Width, H: v.Height, SupportsStreaming: v.Streaming})
 	}
-	if _, err = f.Seek(0, io.SeekStart); err != nil {
-		return err
-	}
-	fmt.Printf("Uploading %q -> topic %d\n", planned.Path, topic)
+	fmt.Printf("Uploading %q (%d/%d, %d bytes) -> topic %d\n", name, part.Number, part.Total, part.Size, topic)
 	up := uploader.NewUploader(rpc).WithPartSize(512 * 1024).WithThreads(o.threads).WithProgress(&uploadProgress{enabled: !o.noProgress})
-	input, err := up.Upload(ctx, uploader.NewUpload(name, f, info.Size()))
+	input, err := up.Upload(ctx, uploader.NewUpload(name, reader, part.Size))
 	if err != nil {
 		return fmt.Errorf("transfer: %w", err)
 	}
-	info, err = f.Stat()
-	if err != nil {
-		return err
-	}
-	if info.Size() != planned.Size || info.ModTime().UnixNano() != planned.ModTime {
-		return errors.New("file changed during transfer; not sending")
+	if err := checkLocalFile(f, planned); err != nil {
+		return fmt.Errorf("not sending: %w", err)
 	}
 	var media tg.InputMediaClass = &tg.InputMediaUploadedDocument{File: input, MimeType: mt, Attributes: attrs, ForceFile: m.forceFile, NosoundVideo: m.video != nil && (o.video || m.video.NoSound)}
 	if o.photo && !m.forceFile && m.video == nil && (mt == "image/jpeg" || mt == "image/png") {
@@ -504,7 +539,7 @@ func uploadLocal(ctx context.Context, rpc *tg.Client, dp *tg.InputPeerChannel, t
 	if !uploadAcknowledged(u, rid) {
 		return errors.New("send response lacks confirmation; verify destination")
 	}
-	fmt.Printf("Sent %q -> topic %d\n", planned.Path, topic)
+	fmt.Printf("Sent %q -> topic %d\n", name, topic)
 	return nil
 }
 func uploadAcknowledged(u tg.UpdatesClass, rid int64) bool {

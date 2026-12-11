@@ -46,12 +46,12 @@ func main() {
 			}
 			return
 		case "version", "--version":
-			fmt.Println("tdl-forumclone v0.3.2")
+			fmt.Println("tdl-forumclone v0.3.3")
 			return
 		}
 	}
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "tdl-forumclone v0.3.2\nUsage: tdl forumclone [clone flags] | create [flags] | upload [flags] | forward [flags]\nUse create --help, upload --help or forward --help for subcommands.\nClone flags:")
+		fmt.Fprintln(os.Stderr, "tdl-forumclone v0.3.3\nUsage: tdl forumclone [clone flags] | create [flags] | upload [flags] | forward [flags]\nUse create --help, upload --help or forward --help for subcommands.\nClone flags:")
 		flag.PrintDefaults()
 	}
 	flag.StringVar(&from, "from", "", "source forum numeric ID")
