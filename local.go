@@ -53,8 +53,8 @@ type localOptions struct {
 func localCommand(mode string, args []string) error {
 	var o localOptions
 	f := flag.NewFlagSet(mode, flag.ContinueOnError)
-	f.StringVar(&o.chat, "c", "", "destination forum numeric ID")
-	f.StringVar(&o.chat, "chat", "", "destination forum numeric ID")
+	f.StringVar(&o.chat, "c", "", "destination chat numeric ID (forum required for create/topic options)")
+	f.StringVar(&o.chat, "chat", "", "destination chat numeric ID (forum required for create/topic options)")
 	f.StringVar(&o.title, "title", "", "topic title (exact match)")
 	f.BoolVar(&o.apply, "apply", false, "perform writes; otherwise preview only")
 	f.DurationVar(&o.delay, "delay", time.Second, "pause between topic creations and upload batches")
@@ -82,7 +82,7 @@ func localCommand(mode string, args []string) error {
 		f.BoolVar(&o.noProgress, "no-progress", false, "hide periodic transfer progress")
 	}
 	f.Usage = func() {
-		fmt.Fprintf(f.Output(), "Usage: tdl forumclone %s -c GROUP [flags]\n", mode)
+		fmt.Fprintf(f.Output(), "Usage: tdl forumclone %s -c CHAT [flags]\n", mode)
 		f.PrintDefaults()
 	}
 	if err := f.Parse(args); err != nil {
@@ -131,8 +131,8 @@ func localCommand(mode string, args []string) error {
 			}
 			plans, err = planFolders(o.paths[0], !o.noRecursive, o.rootTitle)
 		} else {
-			if o.rootTitle != "" || (o.title == "") == (o.topic == 0) {
-				return errors.New("provide exactly one of --title or --topic; --root-topic requires --folders-as-topics")
+			if o.rootTitle != "" || (o.title != "" && o.topic != 0) {
+				return errors.New("--title and --topic are mutually exclusive; --root-topic requires --folders-as-topics")
 			}
 			if o.title != "" {
 				if err = validTitle(o.title); err != nil {
@@ -180,6 +180,55 @@ func singleForum(ctx context.Context, api *tg.Client, id int64) (*tg.InputPeerCh
 	}
 	return nil, fmt.Errorf("group %d not found in account dialogs", id)
 }
+
+// Direct uploads may target an ordinary group, channel, or the General
+// topic of a forum. Resolve only group/channel dialogs, never users.
+func uploadDestination(ctx context.Context, api *tg.Client, id int64) (tg.InputPeerClass, bool, error) {
+	var found tg.InputPeerClass
+	for _, folder := range []int{0, 1} {
+		it := dialogs.NewQueryBuilder(api).GetDialogs().FolderID(folder).BatchSize(100).Iter()
+		for it.Next(ctx) {
+			switch p := it.Value().Peer.(type) {
+			case *tg.InputPeerChannel:
+				if p.ChannelID != id {
+					continue
+				}
+				if _, ok := found.(*tg.InputPeerChat); ok {
+					return nil, false, fmt.Errorf("ambiguous group/channel ID %d", id)
+				}
+				found = p
+			case *tg.InputPeerChat:
+				if p.ChatID != id {
+					continue
+				}
+				if _, ok := found.(*tg.InputPeerChannel); ok {
+					return nil, false, fmt.Errorf("ambiguous group/channel ID %d", id)
+				}
+				found = p
+			}
+		}
+		if err := it.Err(); err != nil {
+			return nil, false, err
+		}
+	}
+	switch p := found.(type) {
+	case *tg.InputPeerChat:
+		fmt.Printf("Destination: group %d\n", id)
+		return p, false, nil
+	case *tg.InputPeerChannel:
+		r, err := api.ChannelsGetChannels(ctx, []tg.InputChannelClass{&tg.InputChannel{ChannelID: p.ChannelID, AccessHash: p.AccessHash}})
+		if err != nil {
+			return nil, false, err
+		}
+		for _, raw := range r.GetChats() {
+			if c, ok := raw.(*tg.Channel); ok && c.ID == id && (c.Broadcast || c.Megagroup) {
+				fmt.Printf("Destination: %q (%d)\n", c.Title, id)
+				return p, c.Forum && c.Megagroup, nil
+			}
+		}
+	}
+	return nil, false, fmt.Errorf("group/channel %d not found in account dialogs", id)
+}
 func freshRandomID() (int64, error) {
 	var b [8]byte
 	for {
@@ -207,9 +256,25 @@ func waitLocal(ctx context.Context, d time.Duration) error {
 
 func runLocal(ctx context.Context, e *extension.Extension, dst int64, mode string, o localOptions, plans []topicPlan) error {
 	api := e.Client().API()
-	dp, err := singleForum(ctx, api, dst)
+	var dp tg.InputPeerClass
+	var forum bool
+	var err error
+	if mode == "create" || o.folders || o.title != "" || o.topic != 0 {
+		dp, err = singleForum(ctx, api, dst)
+		forum = true
+	} else {
+		dp, forum, err = uploadDestination(ctx, api, dst)
+	}
 	if err != nil {
 		return err
+	}
+	// Omitted topic options mean direct delivery (General in a forum).
+	direct, implicitTopic, err := localUploadRoute(mode, o.title, o.topic, o.folders, forum)
+	if err != nil {
+		return err
+	}
+	if implicitTopic != 0 {
+		plans[0].ID = implicitTopic
 	}
 	// Lock all local create/upload operations for this group/account, including
 	// the name lookup, so concurrent runs cannot both create the same topic.
@@ -227,9 +292,16 @@ func runLocal(ctx context.Context, e *extension.Extension, dst int64, mode strin
 		}
 		defer os.Remove(lock)
 	}
-	known, err := topics(ctx, api, dp)
-	if err != nil {
-		return err
+	known := map[int]*tg.ForumTopic{}
+	if forum {
+		channel, ok := dp.(*tg.InputPeerChannel)
+		if !ok {
+			return errors.New("forum destination is not a channel peer")
+		}
+		known, err = topics(ctx, api, channel)
+		if err != nil {
+			return err
+		}
 	}
 	choices := make([]topicChoice, 0, len(known))
 	for _, t := range known {
@@ -239,7 +311,9 @@ func runLocal(ctx context.Context, e *extension.Extension, dst int64, mode strin
 	var size, posts int64
 	for i := range plans {
 		p := &plans[i]
-		if p.ID != 0 {
+		if direct {
+			p.Title = "Direct upload"
+		} else if p.ID != 0 {
 			t, ok := known[p.ID]
 			if !ok {
 				return fmt.Errorf("unknown topic ID %d", p.ID)
@@ -259,7 +333,9 @@ func runLocal(ctx context.Context, e *extension.Extension, dst int64, mode strin
 			}
 		}
 		var label string
-		if p.ID == 0 {
+		if direct {
+			label = "DIRECT"
+		} else if p.ID == 0 {
 			label = "NEW"
 		} else {
 			label = fmt.Sprint(p.ID)
@@ -275,7 +351,11 @@ func runLocal(ctx context.Context, e *extension.Extension, dst int64, mode strin
 			}
 		}
 	}
-	fmt.Printf("Plan: %d topics, %d source files, %d uploads, %.2f MiB\n", len(plans), count, posts, float64(size)/1048576)
+	if direct {
+		fmt.Printf("Plan: direct upload, %d source files, %d uploads, %.2f MiB\n", count, posts, float64(size)/1048576)
+	} else {
+		fmt.Printf("Plan: %d topics, %d source files, %d uploads, %.2f MiB\n", len(plans), count, posts, float64(size)/1048576)
+	}
 	// Strict video mode validates every file before creating topics or uploading.
 	// Cache only small metadata records, not the contents of the files.
 	prepared := make(map[string]localMedia)
@@ -309,6 +389,9 @@ func runLocal(ctx context.Context, e *extension.Extension, dst int64, mode strin
 	// All titles and routing have been checked before any writes.
 	for i := range plans {
 		p := &plans[i]
+		if direct {
+			continue
+		}
 		if p.ID != 0 {
 			fmt.Printf("Existing topic %d %q\n", p.ID, p.Title)
 			continue
@@ -317,7 +400,7 @@ func runLocal(ctx context.Context, e *extension.Extension, dst int64, mode strin
 		if err != nil {
 			return err
 		}
-		u, err := api.MessagesCreateForumTopic(ctx, &tg.MessagesCreateForumTopicRequest{Peer: dp, Title: p.Title, RandomID: rid})
+		u, err := api.MessagesCreateForumTopic(ctx, &tg.MessagesCreateForumTopicRequest{Peer: dp.(*tg.InputPeerChannel), Title: p.Title, RandomID: rid})
 		if err != nil {
 			return fmt.Errorf("create %q: %w; inspect destination before retrying", p.Title, err)
 		}
@@ -466,7 +549,7 @@ func checkLocalFile(f *os.File, planned localFile) error {
 	return nil
 }
 
-func uploadLocal(ctx context.Context, rpc *tg.Client, dp *tg.InputPeerChannel, topic int, planned localFile, o localOptions, prepared map[string]localMedia) error {
+func uploadLocal(ctx context.Context, rpc *tg.Client, dp tg.InputPeerClass, topic int, planned localFile, o localOptions, prepared map[string]localMedia) error {
 	f, err := os.Open(planned.Path)
 	if err != nil {
 		return err
@@ -503,7 +586,7 @@ func uploadLocal(ctx context.Context, rpc *tg.Client, dp *tg.InputPeerChannel, t
 	})
 }
 
-func sendLocalPart(ctx context.Context, rpc *tg.Client, dp *tg.InputPeerChannel, topic int, planned localFile, f *os.File, part uploadPart, reader io.Reader, o localOptions, m localMedia) error {
+func sendLocalPart(ctx context.Context, rpc *tg.Client, dp tg.InputPeerClass, topic int, planned localFile, f *os.File, part uploadPart, reader io.Reader, o localOptions, m localMedia) error {
 	name := part.Name
 	mt := m.mime
 	attrs := []tg.DocumentAttributeClass{&tg.DocumentAttributeFilename{FileName: name}}
@@ -511,7 +594,11 @@ func sendLocalPart(ctx context.Context, rpc *tg.Client, dp *tg.InputPeerChannel,
 		v := m.video
 		attrs = append(attrs, &tg.DocumentAttributeVideo{Duration: v.Duration, W: v.Width, H: v.Height, SupportsStreaming: v.Streaming})
 	}
-	fmt.Printf("Uploading %q (%d/%d, %d bytes) -> topic %d\n", name, part.Number, part.Total, part.Size, topic)
+	target := "chat"
+	if topic > 0 {
+		target = fmt.Sprintf("topic %d", topic)
+	}
+	fmt.Printf("Uploading %q (%d/%d, %d bytes) -> %s\n", name, part.Number, part.Total, part.Size, target)
 	up := uploader.NewUploader(rpc).WithPartSize(512 * 1024).WithThreads(o.threads).WithProgress(&uploadProgress{enabled: !o.noProgress})
 	input, err := up.Upload(ctx, uploader.NewUpload(name, reader, part.Size))
 	if err != nil {
@@ -529,7 +616,7 @@ func sendLocalPart(ctx context.Context, rpc *tg.Client, dp *tg.InputPeerChannel,
 		return err
 	}
 	req := &tg.MessagesSendMediaRequest{Peer: dp, Media: media, Message: o.caption, RandomID: rid, Silent: !o.notify}
-	if topic != 1 {
+	if topic > 1 {
 		req.SetReplyTo(&tg.InputReplyToMessage{ReplyToMsgID: topic})
 	}
 	u, err := rpc.MessagesSendMedia(ctx, req)
@@ -539,7 +626,7 @@ func sendLocalPart(ctx context.Context, rpc *tg.Client, dp *tg.InputPeerChannel,
 	if !uploadAcknowledged(u, rid) {
 		return errors.New("send response lacks confirmation; verify destination")
 	}
-	fmt.Printf("Sent %q -> topic %d\n", name, topic)
+	fmt.Printf("Sent %q -> %s\n", name, target)
 	return nil
 }
 func uploadAcknowledged(u tg.UpdatesClass, rid int64) bool {

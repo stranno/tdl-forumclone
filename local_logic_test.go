@@ -139,3 +139,31 @@ func TestSymlinkRejected(t *testing.T) {
 		t.Fatal("symlink accepted")
 	}
 }
+
+func TestLocalUploadRoute(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode, title      string
+		topic                  int
+		folders, forum, direct bool
+		implicit               int
+		bad                    bool
+	}{
+		{"direct channel/group", "upload", "", 0, false, false, true, 0, false},
+		{"implicit General", "upload", "", 0, false, true, false, 1, false},
+		{"explicit ID", "upload", "", 42, false, true, false, 0, false},
+		{"explicit title", "upload", "Videos", 0, false, true, false, 0, false},
+		{"folders", "upload", "", 0, true, true, false, 0, false},
+		{"create", "create", "Videos", 0, false, true, false, 0, false},
+		{"reject nonforum title", "upload", "Videos", 0, false, false, false, 0, true},
+		{"reject nonforum ID", "upload", "", 42, false, false, false, 0, true},
+		{"reject nonforum folders", "upload", "", 0, true, false, false, 0, true},
+		{"reject nonforum create", "create", "Videos", 0, false, false, false, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, id, err := localUploadRoute(tc.mode, tc.title, tc.topic, tc.folders, tc.forum)
+			if d != tc.direct || id != tc.implicit || (err != nil) != tc.bad {
+				t.Fatalf("got %v, %d, %v", d, id, err)
+			}
+		})
+	}
+}

@@ -2,9 +2,9 @@
 
 [English](README.md) | **Español**
 
-Extensión nativa de TDL para recrear los temas de un supergrupo tipo foro en otro y reenviar sus archivos utilizando la sesión existente de TDL y MTProto. También crea temas individuales y sube archivos locales, creando temas a partir de carpetas. También permite reenviar canales y temas concretos a otros temas, incluso dentro del mismo foro, en orden cronológico o alfabético natural. No requiere Telethon ni bot; la clonación remota no descarga archivos. Código fuente original en Go. Usa tdl/extension v0.20.4 y gotd/td v0.140.0.
+Extensión nativa de TDL para recrear los temas de un supergrupo tipo foro en otro y reenviar sus archivos utilizando la sesión existente de TDL y MTProto. También crea temas individuales y sube archivos locales directamente a canales y grupos con o sin temas, o crea temas a partir de carpetas. También permite reenviar canales y temas concretos a otros temas, incluso dentro del mismo foro, en orden cronológico o alfabético natural. No requiere Telethon ni bot; la clonación remota no descarga archivos. Código fuente original en Go. Usa tdl/extension v0.20.4 y gotd/td v0.140.0.
 
-**Estado:** experimental. El mantenedor ha confirmado la compilación y el funcionamiento de v0.3.2. En v0.3.3 se han superado 48 pruebas locales de lógica Go sin dependencias externas, incluyendo ocho nuevas de división binaria (límites, offsets, nombres, reconstrucción SHA-256, cancelación, fallos y orden de lotes). La compilación completa de v0.3.3 y la subida real de archivos grandes a Telegram siguen pendientes de verificar. Para compilar se necesita Go 1.25.8 o posterior y acceso a las dependencias. Prueba primero con grupos pequeños y contenido que tengas permiso para copiar.
+**Estado:** experimental. El mantenedor ha confirmado la compilación y el funcionamiento de v0.3.2. En v0.3.3 se han superado 48 pruebas locales de lógica Go sin dependencias externas, incluyendo ocho nuevas de división binaria (límites, offsets, nombres, reconstrucción SHA-256, cancelación, fallos y orden de lotes). La revisión de subida directa también ha superado las pruebas de enrutamiento local (10 casos) y las pruebas anteriores de archivos y división. La compilación completa de v0.3.3 y las subidas reales a Telegram siguen pendientes de verificar. Para compilar se necesita Go 1.25.8 o posterior y acceso a las dependencias. Prueba primero con grupos pequeños y contenido que tengas permiso para copiar.
 
 ## Compilar e instalar (Windows 10/11 x64)
 
@@ -55,7 +55,7 @@ Para otra sesión, utiliza `tdl -n mi_sesion forumclone ...` (las opciones globa
 
 ## Nuevos modos: creación y subida (v0.2.0)
 
-Los comandos anteriores de clonación siguen funcionando y conservan sus estados. Para los nuevos modos solo necesitas **un** grupo de destino con Temas habilitado. Como en la clonación, sin `--apply` se muestra una vista previa sin escribir en Telegram. Los títulos se buscan por coincidencia exacta y distinguen mayúsculas/minúsculas. Se reutiliza un tema existente de nombre único; si hay varios, la operación se detiene antes de crear o enviar.
+Los comandos anteriores de clonación siguen funcionando y conservan sus estados. `create` y las opciones de temas requieren un supergrupo tipo foro. `upload` sin opciones de tema también admite canales, grupos convencionales y supergrupos sin temas. En un foro utiliza General (ID 1) si está disponible y abierto. Como en la clonación, sin `--apply` se muestra una vista previa sin escribir en Telegram. Los títulos se buscan por coincidencia exacta y distinguen mayúsculas/minúsculas. Se reutiliza un tema existente de nombre único; si hay varios, la operación se detiene antes de crear o enviar.
 
 ```powershell
 # Crear un tema individual y mostrar su ID; si ya existe, mostrar el ID existente.
@@ -76,13 +76,30 @@ tdl forumclone upload -c 9876543210 -p "D:\Coleccion" --folders-as-topics --appl
 tdl -n mi_sesion forumclone upload -c 9876543210 --title "Videos" -p "D:\Videos" -p "E:\Otros" -t 8 -l 2 --apply
 ```
 
+### Subida directa a canales y grupos (v0.3.3)
+
+Omite `--title`, `--topic` y `--folders-as-topics` para subir directamente a un canal, grupo convencional o supergrupo. Utiliza el ID numérico positivo de `tdl chat ls` (también se admite el prefijo `-100` de canal). El destino debe aparecer en los diálogos de la cuenta y debes tener permisos de publicación. En un foro se selecciona General. Las opciones de temas siguen requiriendo un foro; en grupos sin temas o canales no se crea ninguno. No se admiten chats privados con usuarios.
+
+```powershell
+# Premium: divide automáticamente a 4 GB si es necesario.
+tdl forumclone upload -c 9876543210 -p "D:\Archivos" --apply
+# Sin Premium: divide a 2 GB.
+tdl forumclone upload -c 9876543210 -p "D:\Archivos" --split-size 2 --apply
+# Vista previa sin enviar.
+tdl forumclone upload -c 9876543210 -p "D:\Archivos" --split-size 2
+```
+
+Se conservan todos los parámetros de subida, clasificación multimedia, orden, división, descripciones e hilos. No se crea un tema ni se añade un ID de respuesta en los destinos sin temas. La clonación y el reenvío remoto mantienen sus restricciones anteriores.
+
+### Carpetas como temas
+
 En modo carpetas, cada subcarpeta inmediata determina un tema; los archivos de niveles más profundos se incluyen en ese mismo tema (Telegram no tiene subtemas anidados). Los archivos directamente dentro de la carpeta raíz van a un tema con el nombre de la raíz, que puedes cambiar con `--root-topic "Archivos sueltos"`. Si ese nombre coincide con una subcarpeta, la operación se detiene para evitar una mezcla accidental. Se crean también las subcarpetas vacías como temas vacíos. `--no-recursive` limita la búsqueda a un nivel dentro de cada tema.
 
 ### Opciones nuevas
 
 | Opción | Función |
 |---|---|
-| `--title` | Título exacto del tema. Obligatorio para `create`; en `upload` se usa como alternativa a `--topic` o `--folders-as-topics`. |
+| `--title` | Título exacto del tema. Obligatorio para `create`; en `upload` es opcional, como alternativa a `--topic` o `--folders-as-topics`; omite las tres para subida directa. |
 | `--new` | Solo `create`: crear un nuevo tema aunque exista uno de igual nombre. |
 | `-p`, `--path` | Ruta local. Repetir para varias rutas; en modo carpetas solo una raíz. |
 | `--topic ID` | Subir a un tema existente por ID, sin búsqueda por título. |
@@ -132,7 +149,7 @@ Solo se admiten los valores `2` y `4`, en GB decimales, no GiB. Indica `2` expre
 
 Cada parte es un rango de bytes consecutivos que se lee directamente del original y se envía a través del uploader habitual. No se recodifica, comprime, modifica el original ni se generan archivos temporales. Las partes se envían como documentos genéricos (`application/octet-stream`, `force_file`), no como vídeos o fotos independientes, incluso con `--video`, `--photo` o `--ffprobe`. El modo estricto `--video` sigue validando el vídeo original antes de iniciar las subidas; para carpetas mixtas utiliza el modo predeterminado o `--ffprobe`. Los archivos sin dividir conservan su tratamiento multimedia habitual. Los parámetros de descripción, notificaciones e hilos se aplican a cada parte.
 
-El valor predeterminado `-l 1` conserva el orden lexicográfico existente de las rutas. Incluso con `-l` mayor que 1, cada archivo dividido actúa como barrera: terminan primero las subidas anteriores, se envían y confirman todas las partes consecutivamente y no se inician los archivos posteriores hasta terminar. Se aplica `--delay` entre partes y lotes. Los archivos ordinarios de un lote concurrente pueden seguir finalizando fuera de orden. La vista previa muestra el número de originales y de subidas resultantes. Solo afecta a `upload` local, incluido `--folders-as-topics`; el reenvío no cambia.
+El valor predeterminado `-l 1` conserva el orden lexicográfico existente de las rutas. Incluso con `-l` mayor que 1, cada archivo dividido actúa como barrera: terminan primero las subidas anteriores, se envían y confirman todas las partes consecutivamente y no se inician los archivos posteriores hasta terminar. Se aplica `--delay` entre partes y lotes. Los archivos ordinarios de un lote concurrente pueden seguir finalizando fuera de orden. La vista previa muestra el número de originales y de subidas resultantes. Solo afecta a `upload` local, incluida la subida directa a canales/grupos y `--folders-as-topics`; el reenvío no cambia.
 
 Para recuperar el original, descarga todas las partes en una carpeta y concaténalas en orden numérico. Por ejemplo, desde el **Símbolo del sistema (CMD)**, no PowerShell:
 

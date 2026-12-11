@@ -158,3 +158,18 @@ func planFolders(root string, recursive bool, rootTitle string) ([]topicPlan, er
 	sort.Slice(plans, func(i, j int) bool { return plans[i].Title < plans[j].Title })
 	return plans, nil
 }
+
+// A zero topic is a direct, non-forum destination. General is topic 1.
+func localUploadRoute(mode, title string, topic int, folders, forum bool) (direct bool, implicitTopic int, err error) {
+	specific := mode == "create" || title != "" || topic != 0 || folders
+	if !forum {
+		if specific {
+			return false, 0, errors.New("topic options require a forum destination")
+		}
+		return true, 0, nil
+	}
+	if !specific {
+		return false, 1, nil
+	}
+	return false, 0, nil
+}

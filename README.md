@@ -2,11 +2,11 @@
 
 **English** | [Español](README.es.md)
 
-A native [TDL](https://github.com/iyear/tdl) extension for recreating the topics of a Telegram forum supergroup in another group and forwarding their media using the existing TDL session and MTProto. It can also create individual topics, upload local files, and automatically create topics from local folders. It can also migrate ordinary channels, non-forum supergroups, or individual forum topics into new or existing topics, including within the same forum, without downloading their files. Forwarding can be chronological or naturally sorted by filename.
+A native [TDL](https://github.com/iyear/tdl) extension for recreating the topics of a Telegram forum supergroup in another group and forwarding their media using the existing TDL session and MTProto. It can also create individual topics, upload local files directly to channels and groups (with or without topics), and automatically create topics from local folders. It can also migrate ordinary channels, non-forum supergroups, or individual forum topics into new or existing topics, including within the same forum, without downloading their files. Forwarding can be chronological or naturally sorted by filename.
 
 No Telethon, bot, or additional Telegram login is required. Remote cloning does not download media to your computer. Written in Go, using `tdl/extension` v0.20.4 and `gotd/td` v0.140.0.
 
-**Status:** Experimental. The maintainer has reported successful compilation and use of v0.3.2. In v0.3.3, 48 dependency-free Go logic tests passed locally, including eight new binary-splitting tests (size limits, offsets, names, SHA-256 round-trip, cancellation, failure and batch ordering). The full v0.3.3 build and live Telegram uploads of large files remain unverified. Building requires Go 1.25.8 or later and access to dependencies. Test with small groups and content you have permission to copy.
+**Status:** Experimental. The maintainer has reported successful compilation and use of v0.3.2. In v0.3.3, 48 dependency-free Go logic tests passed locally, including eight new binary-splitting tests (size limits, offsets, names, SHA-256 round-trip, cancellation, failure and batch ordering). The direct-upload revision also passed the local routing test (10 cases) and the existing file/splitting tests. The full v0.3.3 build and live Telegram uploads remain unverified. Building requires Go 1.25.8 or later and access to dependencies. Test with small groups and content you have permission to copy.
 
 ## Features
 
@@ -16,7 +16,7 @@ No Telethon, bot, or additional Telegram login is required. Remote cloning does 
 - Preserve captions and albums; forward in chronological order or natural filename order.
 - Resume remote cloning and copy newly added messages using persistent state.
 - Create individual topics or reuse existing topics by exact title.
-- Upload local files and folders, with automatic topic creation from subfolders.
+- Upload local files and folders directly to channels, basic groups and supergroups, or create topics automatically from subfolders.
 - Configure upload threads, concurrency, captions, notifications, and video/document classification, optionally using FFprobe.
 - Automatically split oversized local files into binary parts of 4 GB (default) or 2 GB (`--split-size 2`), streamed directly without temporary files.
 - Forward ordinary channels or individual forum topics into newly created or existing topics, with extension, filename glob and size filters, ordered inventory and incremental checkpoints.
@@ -83,7 +83,7 @@ tdl forumclone --from 1234567890 --to 9876543210 --all --keep-author --apply
 
 ## Topic creation and local uploads (v0.2.0)
 
-The original cloning commands remain compatible with their existing state files. The new modes require only one destination supergroup with Topics enabled. Like cloning, they default to preview mode unless `--apply` is specified.
+The original cloning commands remain compatible with their existing state files. `create` and explicit topic options require a forum supergroup. `upload` without topic options also supports broadcast channels, basic groups and non-forum supergroups. In a forum it defaults to General (topic 1), if available and open. Like cloning, they default to preview mode unless `--apply` is specified.
 
 Topic titles are matched exactly and are case-sensitive. A uniquely matching topic is reused. If multiple topics have the same title, the operation stops before creating topics or sending files.
 
@@ -105,6 +105,21 @@ tdl forumclone upload -c 9876543210 -p "D:\Collection" --folders-as-topics --app
 # Upload multiple paths with eight threads per file and two concurrent files.
 tdl -n my_session forumclone upload -c 9876543210 --title "Videos" -p "D:\Videos" -p "E:\Other" -t 8 -l 2 --apply
 ```
+
+### Direct uploads to channels and groups (v0.3.3)
+
+Omit `--title`, `--topic` and `--folders-as-topics` to upload straight to a channel, ordinary group or supergroup. Use the positive numeric ID from `tdl chat ls` (the existing `-100` channel prefix is also accepted). The destination must be in the account's dialogs and the account must have permission to publish. A forum defaults to General. Topic-specific options still require a forum; ordinary chats never have topics created. Private user chats are not supported.
+
+```powershell
+# Premium: automatically split at 4 GB, if needed.
+tdl forumclone upload -c 9876543210 -p "D:\Files" --apply
+# Non-Premium: split at 2 GB.
+tdl forumclone upload -c 9876543210 -p "D:\Files" --split-size 2 --apply
+# Preview before sending.
+tdl forumclone upload -c 9876543210 -p "D:\Files" --split-size 2
+```
+
+All upload settings, including media classification, file order, splitting, caption and concurrency, are shared with topic uploads. For direct uploads there is no topic creation or reply-to ID. Remote cloning and forwarding retain their existing destination restrictions.
 
 ### Folder-to-topic mapping
 
@@ -128,7 +143,7 @@ If the root topic name matches an immediate subfolder name, the operation stops 
 
 | Option | Description |
 |---|---|
-| `--title` | Exact topic title. Required for `create`; an alternative to `--topic` or `--folders-as-topics` for `upload`. |
+| `--title` | Exact topic title. Required for `create`; an optional alternative to `--topic` or `--folders-as-topics` for `upload`; omit all three for direct upload. |
 | `--new` | `create` only: create a new topic even if another has the same title. |
 | `-p`, `--path` | Local path. Repeat for multiple paths; folder mode accepts one root directory only. |
 | `--topic ID` | Upload to an existing topic by ID, without title lookup. |
@@ -184,7 +199,7 @@ Only `2` and `4` are accepted; these are decimal GB, not GiB. Choose `2` explici
 
 Parts are raw contiguous byte ranges streamed directly from the source file through the normal uploader. There is no transcoding, compression, temporary split file, or source modification. Each part is a generic document (`application/octet-stream`, forced file), not a standalone video or photo, even when `--video`, `--photo` or `--ffprobe` is used. Strict `--video` still validates the original file before any uploads; use the default mode or `--ffprobe` for mixed folders. Unsplit files retain their usual media handling. The normal caption, notification and thread settings apply to each part.
 
-The default `-l 1` preserves the existing lexicographic path order. Even with `-l` greater than 1, each split file is a barrier: earlier upload batches finish first, parts are uploaded and acknowledged sequentially, and later files cannot begin until all parts finish. The configured `--delay` applies between parts and batches. Ordinary unsplit files within concurrent batches may still finish out of order. Preview shows both source-file and resulting-upload counts. The split operation is local `upload` only, including `--folders-as-topics`; forwarding is unchanged.
+The default `-l 1` preserves the existing lexicographic path order. Even with `-l` greater than 1, each split file is a barrier: earlier upload batches finish first, parts are uploaded and acknowledged sequentially, and later files cannot begin until all parts finish. The configured `--delay` applies between parts and batches. Ordinary unsplit files within concurrent batches may still finish out of order. Preview shows both source-file and resulting-upload counts. The split operation is local `upload` only, including direct channel/group uploads and `--folders-as-topics`; forwarding is unchanged.
 
 To restore the original, download all parts into the same folder and concatenate in numeric order. For example, from **Command Prompt (CMD)**, not PowerShell:
 
