@@ -201,10 +201,11 @@ func runChannelForward(ctx context.Context, e *extension.Extension, sources []in
 		if err = os.MkdirAll(filepath.Dir(lock), 0700); err != nil {
 			return err
 		}
-		if err = os.Mkdir(lock, 0700); err != nil {
-			return fmt.Errorf("cannot acquire %s: %w", lock, err)
+		guard, err := acquireLock(lock)
+		if err != nil {
+			return err
 		}
-		defer os.Remove(lock)
+		defer guard.Close()
 	}
 	usedTargets := map[int]int64{}
 	for _, input := range inputs {
@@ -353,10 +354,11 @@ func forwardOneChannel(ctx context.Context, api *tg.Client, dataDir string, acco
 			return err
 		}
 		lock := path + ".lock"
-		if err = os.Mkdir(lock, 0700); err != nil {
-			return fmt.Errorf("cannot acquire %s: %w", lock, err)
+		guard, err := acquireLock(lock)
+		if err != nil {
+			return err
 		}
-		defer os.Remove(lock)
+		defer guard.Close()
 	}
 	s := channelState{Scope: scope}
 	data, err := os.ReadFile(path)

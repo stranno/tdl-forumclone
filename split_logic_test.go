@@ -14,9 +14,9 @@ import (
 )
 
 func TestSplitLimits(t *testing.T) {
-	for _, gb := range []int{2, 4} {
+	for gb, want := range map[int]int64{2: 2_097_152_000, 4: 4_194_304_000} {
 		n, err := splitByteLimit(gb)
-		if err != nil || n != int64(gb)*1_000_000_000 {
+		if err != nil || n != want || n/(512*1024) != int64(gb)*2000 {
 			t.Fatalf("%d: %d %v", gb, n, err)
 		}
 	}
@@ -27,7 +27,7 @@ func TestSplitLimits(t *testing.T) {
 	}
 }
 func TestSplitBoundaries(t *testing.T) {
-	for _, lim := range []int64{2 * decimalGB, 4 * decimalGB} {
+	for _, lim := range []int64{2 * telegramGB, 4 * telegramGB} {
 		for _, tc := range []struct{ size, want, last int64 }{{1, 1, 1}, {lim - 1, 1, lim - 1}, {lim, 1, lim}, {lim + 1, 2, 1}, {2 * lim, 2, lim}, {2*lim + 123, 3, 123}} {
 			f := localFile{Path: "video.mp4", Size: tc.size}
 			if n := uploadPartCount(f.Size, lim); n != tc.want {
@@ -44,14 +44,14 @@ func TestSplitBoundaries(t *testing.T) {
 	}
 }
 func TestSplitNamesAndLargeOffsets(t *testing.T) {
-	f := localFile{Path: filepath.Join("folder", "vídeo - fiesta.mp4"), Size: 12*decimalGB + 123}
-	p := uploadPartAt(f, 4*decimalGB, 2)
-	if p.Name != "vídeo - fiesta.mp4.003" || p.Offset != 8*decimalGB || p.Size != 4*decimalGB {
+	f := localFile{Path: filepath.Join("folder", "vídeo - fiesta.mp4"), Size: 12*telegramGB + 123}
+	p := uploadPartAt(f, 4*telegramGB, 2)
+	if p.Name != "vídeo - fiesta.mp4.003" || p.Offset != 8*telegramGB || p.Size != 4*telegramGB {
 		t.Fatalf("%+v", p)
 	}
 	f.Size = math.MaxInt64
-	n := uploadPartCount(f.Size, 4*decimalGB)
-	last := uploadPartAt(f, 4*decimalGB, n-1)
+	n := uploadPartCount(f.Size, 4*telegramGB)
+	last := uploadPartAt(f, 4*telegramGB, n-1)
 	if last.Offset+last.Size != f.Size || last.Size <= 0 {
 		t.Fatalf("%+v", last)
 	}

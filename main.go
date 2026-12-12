@@ -12,6 +12,7 @@ import (
 
 	"github.com/gotd/td/telegram/query/dialogs"
 	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
 	"github.com/iyear/tdl/extension"
 )
 
@@ -29,6 +30,7 @@ type state struct {
 
 var from, to, statePath string
 var apply, all, keepAuthor, topicsOnly, retryPending, acceptPending bool
+var noSyncIcons, noSyncNames bool
 var delay time.Duration
 var batchSize int
 
@@ -46,12 +48,12 @@ func main() {
 			}
 			return
 		case "version", "--version":
-			fmt.Println("tdl-forumclone v0.3.3")
+			fmt.Println("tdl-forumclone v0.3.5")
 			return
 		}
 	}
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "tdl-forumclone v0.3.3\nUsage: tdl forumclone [clone flags] | create [flags] | upload [flags] | forward [flags]\nUse create --help, upload --help or forward --help for subcommands.\nClone flags:")
+		fmt.Fprintln(os.Stderr, "tdl-forumclone v0.3.5\nUsage: tdl forumclone [clone flags] | create [flags] | upload [flags] | forward [flags]\nUse create --help, upload --help or forward --help for subcommands.\nClone flags:")
 		flag.PrintDefaults()
 	}
 	flag.StringVar(&from, "from", "", "source forum numeric ID")
@@ -60,7 +62,9 @@ func main() {
 	flag.BoolVar(&apply, "apply", false, "actually create topics and forward (default: preview)")
 	flag.BoolVar(&all, "all", false, "copy ordinary text messages as well as media")
 	flag.BoolVar(&keepAuthor, "keep-author", false, "retain original forwarding attribution")
-	flag.BoolVar(&topicsOnly, "topics-only", false, "create topics without forwarding messages")
+	flag.BoolVar(&topicsOnly, "topics-only", false, "create or update topic names and icons without forwarding messages")
+	flag.BoolVar(&noSyncNames, "no-sync-names", false, "leave existing destination topic names unchanged")
+	flag.BoolVar(&noSyncIcons, "no-sync-icons", false, "leave existing destination topic icons unchanged")
 	flag.BoolVar(&retryPending, "retry-pending", false, "retry ambiguous pending forward after checking destination")
 	flag.BoolVar(&acceptPending, "accept-pending", false, "mark pending batch as delivered after manual verification")
 	flag.DurationVar(&delay, "delay", time.Second, "minimum pause between write requests")
@@ -397,6 +401,13 @@ func run(ctx context.Context, e *extension.Extension, src, dst int64) error {
 	if err = validateGroups(ctx, api, sp, dp); err != nil {
 		return err
 	}
+	if apply {
+		guard, err := acquireLock(filepath.Join(e.Config().DataDir, fmt.Sprintf("local-%d-%d.lock", self.ID, dst)))
+		if err != nil {
+			return err
+		}
+		defer guard.Close()
+	}
 	a, err := topics(ctx, api, sp)
 	if err != nil {
 		return fmt.Errorf("source forum: %w", err)
@@ -418,10 +429,11 @@ func run(ctx context.Context, e *extension.Extension, src, dst int64) error {
 			return err
 		}
 		lock := statePath + ".lock"
-		if err = os.Mkdir(lock, 0700); err != nil {
-			return fmt.Errorf("cannot acquire lock %s: %w", lock, err)
+		guard, err := acquireLock(lock)
+		if err != nil {
+			return err
 		}
-		defer os.Remove(lock)
+		defer guard.Close()
 	}
 	s, err := readState(statePath, self.ID, src, dst)
 	if err != nil {
@@ -454,14 +466,38 @@ func run(ctx context.Context, e *extension.Extension, src, dst int64) error {
 	}
 	sort.Ints(order)
 	fmt.Printf("Source %d -> destination %d; %d source topics; apply=%t\n", src, dst, len(a), apply)
+	type topicUpdate struct {
+		source, target           int
+		title                    string
+		emoji                    int64
+		nameChanged, iconChanged bool
+	}
+	var topicUpdates []topicUpdate
 	for _, id := range order {
 		t := a[id]
 		if mapped, ok := s.Topics[id]; ok {
 			fmt.Printf("  %d -> %d %q\n", id, mapped, t.Title)
+			if target := d[mapped]; target != nil {
+				edit, warn := topicIconChanges(!noSyncIcons, id, mapped, t.IconEmojiID, target.IconEmojiID, t.IconColor, target.IconColor)
+				rename := topicNameChanges(!noSyncNames, id, mapped, t.Title, target.Title)
+				if rename || edit {
+					topicUpdates = append(topicUpdates, topicUpdate{id, mapped, t.Title, t.IconEmojiID, rename, edit})
+				}
+				if rename {
+					fmt.Printf("    Name change: %q -> %q\n", target.Title, t.Title)
+				}
+				if edit {
+					fmt.Printf("    Icon change: %d -> %d\n", target.IconEmojiID, t.IconEmojiID)
+				}
+				if warn {
+					fmt.Printf("    Warning: fallback color differs for topic %d -> %d; Telegram cannot edit fallback color\n", id, mapped)
+				}
+			}
 		} else {
 			fmt.Printf("  %d -> NEW %q\n", id, t.Title)
 		}
 	}
+	fmt.Printf("Existing topic metadata updates: %d\n", len(topicUpdates))
 	if !apply {
 		fmt.Println("Preview only. No Telegram writes.")
 		if topicsOnly {
@@ -487,6 +523,28 @@ func run(ctx context.Context, e *extension.Extension, src, dst int64) error {
 	}
 	if s.Pending != nil && topicsOnly {
 		return fmt.Errorf("resolve pending batch before topics-only operation")
+	}
+	// Existing topics are addressed by their persisted IDs, never by title.
+	// No message checkpoint changes are needed for metadata edits.
+	for _, change := range topicUpdates {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+		req := &tg.MessagesEditForumTopicRequest{Peer: dp, TopicID: change.target}
+		if change.nameChanged {
+			req.SetTitle(change.title)
+		}
+		if change.iconChanged {
+			// Include the flag even when emoji ID is zero.
+			req.SetIconEmojiID(change.emoji)
+		}
+		if _, err = api.MessagesEditForumTopic(ctx, req); err != nil && !tgerr.Is(err, "TOPIC_NOT_MODIFIED") {
+			return fmt.Errorf("sync metadata of topic %d -> %d: %w (use --no-sync-names and/or --no-sync-icons to leave existing metadata unchanged)", change.source, change.target, err)
+		}
+		fmt.Printf("Synced topic %d -> %d (name=%t, icon=%t)\n", change.source, change.target, change.nameChanged, change.iconChanged)
+		if err = pause(ctx); err != nil {
+			return err
+		}
 	}
 	// Never implicitly merge topics based on titles, even if they match.
 	for _, id := range order {
@@ -519,7 +577,7 @@ func run(ctx context.Context, e *extension.Extension, src, dst int64) error {
 		}
 	}
 	if topicsOnly {
-		fmt.Println("Topic creation complete.")
+		fmt.Println("Topic creation and metadata synchronization complete.")
 		return nil
 	}
 	if s.Pending != nil {

@@ -77,7 +77,7 @@ func localCommand(mode string, args []string) error {
 		f.BoolVar(&o.video, "video", false, "require every file to be a video; use ffprobe if available")
 		f.BoolVar(&o.document, "document", false, "force every file to be sent as a document")
 		f.BoolVar(&o.ffprobe, "ffprobe", false, "use ffprobe for video metadata (requires ffprobe in PATH)")
-		f.IntVar(&o.splitGB, "split-size", 4, "split larger files into parts of 4 or 2 decimal GB")
+		f.IntVar(&o.splitGB, "split-size", 4, "split larger files into parts of 4000 MiB (4) or 2000 MiB (2)")
 		f.BoolVar(&o.notify, "notify", false, "send notifications (default silent)")
 		f.BoolVar(&o.noProgress, "no-progress", false, "hide periodic transfer progress")
 	}
@@ -287,10 +287,11 @@ func runLocal(ctx context.Context, e *extension.Extension, dst int64, mode strin
 		if err = os.MkdirAll(filepath.Dir(lock), 0700); err != nil {
 			return err
 		}
-		if err = os.Mkdir(lock, 0700); err != nil {
-			return fmt.Errorf("cannot acquire %s: %w", lock, err)
+		guard, err := acquireLock(lock)
+		if err != nil {
+			return err
 		}
-		defer os.Remove(lock)
+		defer guard.Close()
 	}
 	known := map[int]*tg.ForumTopic{}
 	if forum {

@@ -7,13 +7,13 @@ import (
 	"path/filepath"
 )
 
-const decimalGB int64 = 1_000_000_000
+const telegramGB int64 = 1000 * 1024 * 1024
 
 func splitByteLimit(gb int) (int64, error) {
 	if gb != 2 && gb != 4 {
-		return 0, fmt.Errorf("--split-size must be 2 or 4 (decimal GB)")
+		return 0, fmt.Errorf("--split-size must be 2 or 4 (2000 or 4000 MiB)")
 	}
-	return int64(gb) * decimalGB, nil
+	return int64(gb) * telegramGB, nil
 }
 
 type uploadPart struct {

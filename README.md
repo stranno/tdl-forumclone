@@ -1,4 +1,4 @@
-# tdl-forumclone v0.3.3 (experimental)
+# tdl-forumclone v0.3.5 (experimental)
 
 **English** | [Español](README.es.md)
 
@@ -6,19 +6,19 @@ A native [TDL](https://github.com/iyear/tdl) extension for recreating the topics
 
 No Telethon, bot, or additional Telegram login is required. Remote cloning does not download media to your computer. Written in Go, using `tdl/extension` v0.20.4 and `gotd/td` v0.140.0.
 
-**Status:** Experimental. The maintainer has reported successful compilation and use of v0.3.2. In v0.3.3, 48 dependency-free Go logic tests passed locally, including eight new binary-splitting tests (size limits, offsets, names, SHA-256 round-trip, cancellation, failure and batch ordering). The direct-upload revision also passed the local routing test (10 cases) and the existing file/splitting tests. The full v0.3.3 build and live Telegram uploads remain unverified. Building requires Go 1.25.8 or later and access to dependencies. Test with small groups and content you have permission to copy.
+**Status:** Experimental. Previous versions have been used successfully. v0.3.5 synchronizes topic names and emoji, uses 4000/2000 MiB split limits, and replaces directory locks with OS-managed file locks. Local logic tests passed on Linux; the Windows x64 local test suite cross-compiled but was not run on Windows. The full build and live Telegram changes remain unverified. Building requires Go 1.25.8 or later and access to dependencies.
 
 ## Features
 
 - Clone forum topics, including empty topics, and forward their media without downloading it locally.
-- Preserve topic names, icon colors, and custom emoji when Telegram permits.
+- Preserve topic names, icon colors, and custom emoji when creating topics; synchronize existing topic names and emoji on subsequent clone runs.
 - Forward messages with or without the original forward attribution.
 - Preserve captions and albums; forward in chronological order or natural filename order.
 - Resume remote cloning and copy newly added messages using persistent state.
 - Create individual topics or reuse existing topics by exact title.
 - Upload local files and folders directly to channels, basic groups and supergroups, or create topics automatically from subfolders.
 - Configure upload threads, concurrency, captions, notifications, and video/document classification, optionally using FFprobe.
-- Automatically split oversized local files into binary parts of 4 GB (default) or 2 GB (`--split-size 2`), streamed directly without temporary files.
+- Automatically split oversized local files into binary parts of 4000 MiB (default) or 2000 MiB (`--split-size 2`), streamed directly without temporary files.
 - Forward ordinary channels or individual forum topics into newly created or existing topics, with extension, filename glob and size filters, ordered inventory and incremental checkpoints.
 - Preview operations without making changes; `--apply` is required to write to Telegram.
 
@@ -65,8 +65,10 @@ To use a different TDL namespace, run `tdl -n my_session forumclone ...` (global
 
 | Option | Description |
 |---|---|
-| `--apply` | Authorize changes. Without it, no topics are created and no messages are sent. |
-| `--topics-only` | Skip history scanning and message forwarding. |
+| `--apply` | Authorize changes. Without it, no topics are created or edited and no messages are sent. |
+| `--topics-only` | Create missing topics and synchronize existing topic names and emoji without scanning history or forwarding messages. |
+| `--no-sync-names` | Leave existing destination topic names unchanged. New topics still copy source names. |
+| `--no-sync-icons` | Leave existing destination topic icons unchanged. New topics still copy source icons. |
 | `--all` | Include regular text messages and other media. Service messages are excluded. |
 | `--keep-author` | Preserve forward attribution when Telegram allows it. By default, requests `DropAuthor`. |
 | `--delay 2s` | Minimum delay between writes. Default: 1 second. The TDL SDK provides flood-wait/retry middleware. |
@@ -80,6 +82,29 @@ To use a different TDL namespace, run `tdl -n my_session forumclone ...` (global
 ```powershell
 tdl forumclone --from 1234567890 --to 9876543210 --all --keep-author --apply
 ```
+
+### Incremental topic metadata synchronization (v0.3.5)
+
+Full forum cloning compares titles and custom emoji IDs in already mapped topics on every run, even if there are no new messages. It edits only fields that differ, using the existing destination topic ID. A title and emoji change can be applied in a single request. Resetting the emoji restores the fallback icon. The source wins over manual destination edits unless disabled explicitly. Existing JSON state files remain compatible; no messages are forwarded again because of a metadata edit.
+
+```powershell
+# Preview names, icons and missing topics, without scanning history.
+tdl forumclone --from 1234567890 --to 9876543210 --topics-only
+# Create missing topics and synchronize names/icons without forwarding messages.
+tdl forumclone --from 1234567890 --to 9876543210 --topics-only --apply
+# Normal incremental cloning, including metadata synchronization.
+tdl forumclone --from 1234567890 --to 9876543210 --apply
+# Preserve existing destination names and/or icons instead.
+tdl forumclone --from 1234567890 --to 9876543210 --no-sync-names --no-sync-icons --apply
+```
+
+Keep the original `--all`, `--keep-author` and `--state` options, if used. General (ID 1) can be renamed when available in both topic lists, but its icon is never edited. Telegram's [editForumTopic](https://core.telegram.org/method/messages.editForumTopic) API cannot change the fallback color; a mismatch is reported but does not stop cloning. The group's profile photo is not synchronized. Edits require appropriate permissions and some emoji require Premium. If an edit fails, the run stops with an explicit error (except `TOPIC_NOT_MODIFIED`, which is harmless); use `--no-sync-names` or `--no-sync-icons` independently to skip the relevant changes. This feature applies to full forum cloning, not the separate `forward` or `upload` commands.
+
+### Automatic lock recovery (v0.3.5)
+
+All write modes use exclusive OS-managed file locks, shared per destination/account, plus a separate lock for remote JSON state. The operating system releases the lock on normal exit or process termination. The regular `.lock` file intentionally stays on disk; its existence alone does not mean a transfer is active. **Do not delete these files**, especially while a process is running. A second process receives an error if the lock is held. A crash may still require pending-batch recovery or restarting a local upload; automatic lock release does not resolve ambiguous sends.
+
+Older releases used `.lock` directories without owner information. If a legacy directory remains, close all old ForumClone/TDL processes and remove only that directory once, then retry. Do not mix versions concurrently. Never delete JSON checkpoints to clear a lock. Supported native locking: Windows (LockFileEx), Linux, macOS and the listed BSD platforms (flock); use a local filesystem.
 
 ## Topic creation and local uploads (v0.2.0)
 
@@ -111,9 +136,9 @@ tdl -n my_session forumclone upload -c 9876543210 --title "Videos" -p "D:\Videos
 Omit `--title`, `--topic` and `--folders-as-topics` to upload straight to a channel, ordinary group or supergroup. Use the positive numeric ID from `tdl chat ls` (the existing `-100` channel prefix is also accepted). The destination must be in the account's dialogs and the account must have permission to publish. A forum defaults to General. Topic-specific options still require a forum; ordinary chats never have topics created. Private user chats are not supported.
 
 ```powershell
-# Premium: automatically split at 4 GB, if needed.
+# Premium: automatically split at 4000 MiB, if needed.
 tdl forumclone upload -c 9876543210 -p "D:\Files" --apply
-# Non-Premium: split at 2 GB.
+# Non-Premium: split at 2000 MiB.
 tdl forumclone upload -c 9876543210 -p "D:\Files" --split-size 2 --apply
 # Preview before sending.
 tdl forumclone upload -c 9876543210 -p "D:\Files" --split-size 2
@@ -152,7 +177,7 @@ If the root topic name matches an immediate subfolder name, the operation stops 
 | `--no-recursive` | Do not scan subdirectories within each topic. |
 | `-t`, `--threads` | Upload threads per file (1–32, default 4). |
 | `-l`, `--limit` | Concurrent files (1–8, default 1 to preserve order). |
-| `--split-size 2` / `--split-size 4` | Maximum local file/part size in decimal GB. Default 4; select 2 for non-Premium accounts. Files at or below the limit are unchanged. |
+| `--split-size 2` / `--split-size 4` | Maximum local file/part size: 4000 MiB (4, default) or 2000 MiB (2, non-Premium). Files at or below the limit are unchanged. |
 | `--caption` | Shared plain-text caption for all files. Default: empty. |
 | `--photo` | Send JPEG/PNG files as photos (Telegram may recompress them). Default: upload as files. |
 | `--video` | Strict video mode: validate all files before creating topics or uploading; use FFprobe if available, otherwise the built-in MP4 parser. |
@@ -187,15 +212,15 @@ The extension sends Telegram video attributes with the actual duration, dimensio
 ### Automatic binary splitting (v0.3.3)
 
 ```powershell
-# Premium: split files larger than 4,000,000,000 bytes automatically (default).
+# Premium: split files larger than 4,194,304,000 bytes automatically (default).
 tdl forumclone upload -c 9876543210 --title "Archive" -p "D:\Files" --apply
-# Non-Premium: split files larger than 2,000,000,000 bytes.
+# Non-Premium: split files larger than 2,097,152,000 bytes.
 tdl forumclone upload -c 9876543210 --title "Archive" -p "D:\Files" --split-size 2 --apply
 # Preview the number of parts without uploading or creating topics.
 tdl forumclone upload -c 9876543210 --title "Archive" -p "D:\Files" --split-size 2
 ```
 
-Only `2` and `4` are accepted; these are decimal GB, not GiB. Choose `2` explicitly for a non-Premium account: the extension does not automatically detect or switch the subscription limit. Telegram still enforces account-specific restrictions. With `--split-size 4`, a file of 9,500,000,000 bytes named `movie.mp4` is sent as `movie.mp4.001` (4 GB), `movie.mp4.002` (4 GB), and `movie.mp4.003` (1.5 GB). A file exactly at the limit is uploaded unchanged, with its original name; no empty trailing part is generated. The same applies to any file type, including archives, ISOs and documents.
+Only `2` and `4` are accepted: 2 means 2000 MiB (2,097,152,000 bytes), and 4 means 4000 MiB (4,194,304,000 bytes). These limits correspond to 4000 or 8000 upload blocks of 512 KiB, respectively, under Telegram’s standard configuration. Choose `2` explicitly for a non-Premium account: the extension does not automatically detect or switch the subscription limit. Telegram still enforces account-specific restrictions. With `--split-size 4`, a file of 9,500,000,000 bytes named `movie.mp4` is sent as `movie.mp4.001` and `movie.mp4.002` (4,194,304,000 bytes each), and `movie.mp4.003` (1,111,392,000 bytes). A file exactly at the limit is uploaded unchanged, with its original name; no empty trailing part is generated. The same applies to any file type, including archives, ISOs and documents.
 
 Parts are raw contiguous byte ranges streamed directly from the source file through the normal uploader. There is no transcoding, compression, temporary split file, or source modification. Each part is a generic document (`application/octet-stream`, forced file), not a standalone video or photo, even when `--video`, `--photo` or `--ffprobe` is used. Strict `--video` still validates the original file before any uploads; use the default mode or `--ffprobe` for mixed folders. Unsplit files retain their usual media handling. The normal caption, notification and thread settings apply to each part.
 
@@ -217,7 +242,7 @@ It does not reproduce every feature of `tdl up`: caption expressions, custom thu
 
 **Local uploads do not yet have persistent transfer tracking.** Repeating `upload` reuses existing topics but uploads the files again. If interrupted or cancelled, inspect the messages already sent and retry only the remaining files. Existing cloning state is unaffected. Uploads stop after the first failed batch; other uploads already in flight may have completed.
 
-Local files and topics are never deleted. File discovery rejects empty files, symbolic links, and invalid paths. Do not run another clone/upload instance against the same destination simultaneously. If an interrupted create/upload operation leaves a `local-<account>-<group>.lock` directory in the extension's data directory, remove only that directory after verifying that no other process is active.
+Local files and topics are never deleted. File discovery rejects empty files, symbolic links, and invalid paths. Do not run another clone/upload instance against the same destination simultaneously. Locks are released by the operating system after exit; see Automatic lock recovery for old lock directories.
 
 For an initial test, use a private test group, an empty topic, and two subfolders containing small files. Review the preview, execute with `--apply`, and verify the topic IDs and received files. Then test `--topic`, `--photo`, and an MP4 video. Avoid starting with an entire collection.
 
@@ -304,7 +329,7 @@ Use the **same** source, `--from-topic` (if applicable), destination, topic sele
 
 The JSON records `target_topic`, `last_message`, `seed`, `creating_topic` and `pending_batch`. Before each send a pending batch is saved. In date mode the checkpoint advances after Telegram acknowledges all IDs. In name mode, `name_window` stores the upper ID boundary and `name_done` records individually acknowledged IDs, preventing high IDs sent first from skipping older unsent messages; after the full window finishes, these fields are cleared and `last_message` advances. Do not edit these fields to resume. If a batch is ambiguous, verify the destination manually. If every message arrived, repeat the original single-source command with `--accept-pending --apply`; if none arrived, use `--retry-pending --apply`. A partial delivery needs manual reconciliation; no automatic retry is assumed safe indefinitely.
 
-If `creating_topic` is `true`, inspect the destination before retrying. Back up the JSON first. If creation succeeded, set `target_topic` to the confirmed new ID and `creating_topic` to `false`; if you confirm it did not occur, set only `creating_topic` to `false` and rerun. Do not change the seed. Remove stale `.lock` directories only when no process is active. Do not run clone/upload/forward concurrently against the same group. The first run may create an empty topic if no files match. Later runs only append newer selected message IDs (sorted within each run); they do not sync edits or deletions. The initial scan may take time on large channels.
+If `creating_topic` is `true`, inspect the destination before retrying. Back up the JSON first. If creation succeeded, set `target_topic` to the confirmed new ID and `creating_topic` to `false`; if you confirm it did not occur, set only `creating_topic` to `false` and rerun. Do not change the seed. See Automatic lock recovery for legacy `.lock` directories; do not remove regular lock files. Do not run clone/upload/forward concurrently against the same group. The first run may create an empty topic if no files match. Later runs only append newer selected message IDs (sorted within each run); they do not sync edits or deletions. The initial scan may take time on large channels.
 
 ## Cloning state and recovery
 
@@ -322,12 +347,12 @@ Inspect the source IDs in `pending_batch.ids` and the destination topic:
 
 Do not delete the state file to resume cloning.
 
-If `creating_topic` is nonzero, a failure or interruption occurred during topic creation. Stop the extension, back up the JSON file, and inspect the destination. If the topic was created, add the source-to-destination ID pair to the `topics` map and set `creating_topic` to `0`. If you confirm it was not created, only reset `creating_topic` to `0` and rerun. Do not guess the destination ID if the response was lost. If the process terminated without releasing its `.lock` directory, remove only that directory after confirming no other process is active.
+If `creating_topic` is nonzero, a failure or interruption occurred during topic creation. Stop the extension, back up the JSON file, and inspect the destination. If the topic was created, add the source-to-destination ID pair to the `topics` map and set `creating_topic` to `0`. If you confirm it was not created, only reset `creating_topic` to `0` and rerun. Do not guess the destination ID if the response was lost. See Automatic lock recovery for legacy `.lock` directories.
 
 ## Design and limitations
 
-- Topics are enumerated with pagination and created in ascending source ID order. The extension attempts to preserve names, colors, and custom emoji. Telegram may require Premium for certain icons. If an emoji is rejected, the extension stops instead of silently substituting another icon.
-- General retains the destination group's name and configuration. Pinned messages, visual topic ordering by activity, permissions, members, closed/hidden states, and group settings are not replicated. Service messages, original reply relationships, reactions, original sending dates, subsequent edits, and deletions are not preserved.
+- Topics are enumerated with pagination and created in ascending source ID order. The extension attempts to preserve names, colors, and custom emoji. Telegram may require Premium for certain icons. On incremental runs, existing names and custom emoji are synchronized by default; existing fallback colors cannot be edited. If an emoji is rejected, the extension stops instead of silently substituting another icon.
+- General can synchronize its topic name, but retains its icon and other configuration. Pinned messages, visual topic ordering by activity, permissions, members, closed/hidden states, and group settings are not replicated. Service messages, original reply relationships, reactions, original sending dates, subsequent edits, and deletions are not preserved.
 - The global message history is read in pages. Messages are classified using their topic headers, kept in ascending ID order, and grouped into albums. If an unknown topic or interleaved album is detected, the extension stops before sending instead of guessing. Preview counts do not guarantee that the server will accept every forward. Keep the source stable during initial migration: an album posted concurrently could be split across runs. Test General, multiple topics, replies, and an album spanning a pagination boundary.
 - Media-only mode includes Telegram photos and documents (videos, voice messages, audio, regular files, etc.). Link previews and some special content types are excluded. Use `--all` to attempt forwarding other ordinary messages. There is no conversion or download/re-upload fallback. Protected content causes the operation to stop; restrictions are not bypassed.
 - History scanning can take time. Selected message IDs and a set of seen IDs are kept in memory, not the media itself. This is not a real-time replicator: later runs append new messages based on source IDs.
