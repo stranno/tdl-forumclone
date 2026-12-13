@@ -2,11 +2,15 @@
 
 **English** | [Español](README.es.md)
 
+[![License: AGPL v3](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
+
+**Independent extension for [TDL (iyear/tdl)](https://github.com/iyear/tdl)** · [TDL documentation](https://docs.iyear.me/tdl/) · [Extension guide](https://docs.iyear.me/tdl/guide/extensions/)
+
 A native [TDL](https://github.com/iyear/tdl) extension for recreating the topics of a Telegram forum supergroup in another group and forwarding their media using the existing TDL session and MTProto. It can also create individual topics, upload local files directly to channels and groups (with or without topics), and automatically create topics from local folders. It can also migrate ordinary channels, non-forum supergroups, or individual forum topics into new or existing topics, including within the same forum, without downloading their files. Forwarding can be chronological or naturally sorted by filename.
 
 No Telethon, bot, or additional Telegram login is required. Remote cloning does not download media to your computer. Written in Go, using `tdl/extension` v0.20.4 and `gotd/td` v0.140.0.
 
-**Status:** Experimental. Previous versions have been used successfully. v0.3.5 synchronizes topic names and emoji, uses 4000/2000 MiB split limits, and replaces directory locks with OS-managed file locks. Local logic tests passed on Linux; the Windows x64 local test suite cross-compiled but was not run on Windows. The full build and live Telegram changes remain unverified. Building requires Go 1.25.8 or later and access to dependencies.
+**Status:** Experimental. The maintainer reports successful practical use through v0.3.5. v0.3.5 synchronizes topic names and emoji, uses 4000/2000 MiB split limits, and replaces directory locks with OS-managed file locks. Local logic tests passed on Linux; the Windows x64 local test suite cross-compiled but was not run on Windows. The original development environment did not independently verify the full build or all live Telegram operations. Building requires Go 1.25.8 or later and access to dependencies.
 
 ## Features
 
@@ -21,6 +25,23 @@ No Telethon, bot, or additional Telegram login is required. Remote cloning does 
 - Automatically split oversized local files into binary parts of 4000 MiB (default) or 2000 MiB (`--split-size 2`), streamed directly without temporary files.
 - Forward ordinary channels or individual forum topics into newly created or existing topics, with extension, filename glob and size filters, ordered inventory and incremental checkpoints.
 - Preview operations without making changes; `--apply` is required to write to Telegram.
+
+## Installation from GitHub Releases (Windows x64)
+
+Once a compatible public release has been published, install it with TDL's native extension manager (replace `OWNER` with the GitHub repository owner):
+
+```powershell
+tdl extension install OWNER/tdl-forumclone
+tdl forumclone --help
+```
+
+For subsequent updates to an extension installed from GitHub:
+
+```powershell
+tdl extension upgrade forumclone
+```
+
+Alternatively, download `tdl-forumclone-windows-amd64.exe` from this repository's Releases page, rename it to `tdl-forumclone.exe`, and run `tdl extension install --force .\tdl-forumclone.exe`. Installing from a release does not require Go. A private GitHub repository requires a suitable `GITHUB_TOKEN` as described in the [TDL extension guide](https://docs.iyear.me/tdl/guide/extensions/). If a compatible release is not available, build from source as described below.
 
 ## Build and installation (Windows 10/11 x64)
 
@@ -373,3 +394,9 @@ If `creating_topic` is nonzero, a failure or interruption occurred during topic 
 - [Telegram forum API](https://core.telegram.org/api/forum)
 - [Telegram messages.forwardMessages](https://core.telegram.org/method/messages.forwardMessages)
 - [gotd/td v0.140.0 Telegram API bindings](https://github.com/gotd/td/tree/v0.140.0/tg)
+
+## Credits and license
+
+ForumClone is an independent, community-developed extension; it is not an official TDL product or a fork of TDL. Thanks to [iyear](https://github.com/iyear) and the [TDL contributors](https://github.com/iyear/tdl) for the toolkit and extension SDK, and to the [gotd contributors](https://github.com/gotd/td) for the MTProto library.
+
+ForumClone is licensed under the [GNU Affero General Public License, version 3 (AGPL-3.0)](LICENSE), consistent with the TDL SDK's license. Third-party components retain their own licenses and copyright notices. When redistributing binaries, provide the corresponding source for that build, including the applicable dependency source, build scripts and license notices, in accordance with their licenses. The software is provided without warranty.
